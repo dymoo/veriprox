@@ -3,6 +3,7 @@ import Veriprox.Framing
 import Veriprox.Canonical
 import Veriprox.Security
 import Veriprox.Waf
+import Veriprox.Swarm
 import Veriprox.StateMachine
 
 /-
