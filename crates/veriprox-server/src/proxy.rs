@@ -3,6 +3,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
 use http::{Request, Response, StatusCode};
@@ -18,31 +19,39 @@ use tracing::{debug, info, warn};
 use veriprox_core::config::SecurityGate;
 use veriprox_core::http1::Header;
 use veriprox_core::{
-    Action, ConnState, Event, RedactedLogRecord, TransportMeta, VerifiedAccessIdentity,
+    parse_tls_client_hello_ja4, Action, ConnState, Event, TlsClientProfile, TransportMeta,
+    VerifiedAccessIdentity,
 };
 
 use crate::admin::SharedRuntime;
+use crate::logging::emit_structured_access_log;
 use crate::tls::{build_quic_h3_server_config, build_tcp_tls_config, load_server_tls_material};
 use crate::upstream::UpstreamPool;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Emit a provably redacted structured JSON access log via `tracing`.
-fn emit_redacted_log(log: &RedactedLogRecord) {
-    debug!(
-        route_id = ?log.route_id,
-        method = %log.method,
-        host = %log.host,
-        path = %log.path,
-        peer_ip = %log.peer_ip,
-        status = log.status,
-        outcome = %log.outcome,
-        "access_log"
-    );
+fn is_websocket_upgrade(headers: &[Header]) -> bool {
+    let has_ws = headers
+        .iter()
+        .any(|h| h.lower_name == "upgrade" && h.value.eq_ignore_ascii_case("websocket"));
+    let has_conn_up = headers.iter().any(|h| {
+        h.lower_name == "connection" && h.value.to_ascii_lowercase().contains("upgrade")
+    });
+    has_ws && has_conn_up
 }
 
-/// Inspect headers for `Cf-Access-Jwt-Assertion` and run fail-closed verification
-/// if any route matching `host` uses `SecurityGate::AccessGated`.
+async fn apply_bounded_tarpit(rt: &SharedRuntime, route_id: &str, delay_ms: u64) {
+    if delay_ms == 0 {
+        return;
+    }
+    if let Ok(_permit) = rt.tarpit_semaphore.try_acquire() {
+        rt.metrics.tarpit_active.fetch_add(1, Ordering::Relaxed);
+        rt.metrics.record_swarm_event(route_id, "tarpit");
+        tokio::time::sleep(Duration::from_millis(delay_ms.min(2000))).await;
+        rt.metrics.tarpit_active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub async fn maybe_verify_access_jwt(
     rt: &SharedRuntime,
     host: &str,
@@ -64,25 +73,40 @@ pub async fn maybe_verify_access_jwt(
             ..
         } = &r.gate
         {
-            Some((team_name.clone(), aud_tags.clone()))
+            Some((r.id.clone(), team_name.clone(), aud_tags.clone()))
         } else {
             None
         }
     });
 
-    let (team_name, aud_tags) = gate_params?;
-    let token = headers
+    let (route_id, team_name, aud_tags) = gate_params?;
+    let Some(token) = headers
         .iter()
         .find(|h| h.lower_name == "cf-access-jwt-assertion")
-        .map(|h| h.value.as_str())?;
+        .map(|h| h.value.as_str())
+    else {
+        rt.metrics.record_access_jwt(&route_id, "missing");
+        return None;
+    };
 
-    rt.access_verifier
+    match rt
+        .access_verifier
         .verify(token, &team_name, &aud_tags)
         .await
-        .ok()
+    {
+        Ok(id) => {
+            rt.metrics.record_access_jwt(&route_id, "ok");
+            Some(id)
+        }
+        Err(_) => {
+            rt.metrics.record_access_jwt(&route_id, "invalid");
+            None
+        }
+    }
 }
 
-/// Serve raw HTTP/1.1 directly through the Lean-verified `veriprox-core` Sans-IO parser & state machine.
+/// Serve raw HTTP/1.1 (including RFC 6455 WebSocket upgrades) directly through the
+/// Lean-verified, lock-free `veriprox-core` Sans-IO pipeline.
 pub async fn serve_http1_listener(
     listener: TcpListener,
     rt: Arc<SharedRuntime>,
@@ -115,6 +139,7 @@ async fn handle_raw_http1_conn(
         tls_sni: None,
         via_tunnel: false,
         verified_access: None,
+        client_fingerprint: None,
     };
     let mut state = ConnState::new(conn_id, meta);
     let mut read_buf = [0u8; 8192];
@@ -123,16 +148,19 @@ async fn handle_raw_http1_conn(
         let n = match stream.read(&mut read_buf).await {
             Ok(0) => {
                 let cfg = rt.config.load();
-                let mut waf = rt.waf.lock().unwrap();
-                let _ = state.step(Event::ClientClosed, &cfg, &mut waf);
+                let _ = state.step(Event::ClientClosed, &cfg, &rt.waf);
                 break;
             }
             Ok(n) => n,
-            Err(_) => break,
+            Err(_) => {
+                let cfg = rt.config.load();
+                let _ = state.step(Event::ClientClosed, &cfg, &rt.waf);
+                break;
+            }
         };
 
+        let req_start = Instant::now();
         let cfg = rt.config.load();
-        // Pre-verify Access JWT only if any configured route uses AccessGated.
         let has_access_route = cfg
             .routes
             .iter()
@@ -144,17 +172,29 @@ async fn handle_raw_http1_conn(
             }
         }
 
-        let actions = {
-            let mut waf = rt.waf.lock().unwrap();
-            state.step(Event::ClientBytes(read_buf[..n].to_vec()), &cfg, &mut waf)
-        };
+        let actions = state.step(Event::ClientBytes(read_buf[..n].to_vec()), &cfg, &rt.waf);
 
         let mut should_close = false;
         for action in actions {
             match action {
                 Action::EmitLog(log) => {
-                    rt.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-                    emit_redacted_log(&log);
+                    let dur = req_start.elapsed().as_secs_f64();
+                    let route_label = log.route_id.as_deref().unwrap_or("_unmatched");
+                    rt.metrics
+                        .record_http_request(route_label, "h1", &log.method, log.status, dur);
+                    if log.outcome.starts_with("swarm_") {
+                        rt.metrics.record_swarm_event(route_label, &log.outcome);
+                    }
+                    emit_structured_access_log(
+                        &cfg.observability,
+                        rt.loki_sink.as_ref(),
+                        &log,
+                        "h1",
+                        dur * 1000.0,
+                        None,
+                        None,
+                        false,
+                    );
                 }
                 Action::AbortConnection { reason } => {
                     rt.metrics.requests_blocked_gate.fetch_add(1, Ordering::Relaxed);
@@ -172,10 +212,7 @@ async fn handle_raw_http1_conn(
                         rt.metrics
                             .requests_rejected_parse
                             .fetch_add(1, Ordering::Relaxed);
-                    } else if headers
-                        .iter()
-                        .any(|h| h.lower_name == "x-veriprox-waf")
-                    {
+                    } else if headers.iter().any(|h| h.lower_name == "x-veriprox-waf") {
                         rt.metrics
                             .requests_blocked_waf
                             .fetch_add(1, Ordering::Relaxed);
@@ -191,28 +228,83 @@ async fn handle_raw_http1_conn(
                     }
                 }
                 Action::ForwardUpstream(fwd) => {
+                    rt.metrics
+                        .record_client_profile(fwd.client_profile.class.as_label());
+                    if fwd.waf_decision.evaluated {
+                        let sigs: Vec<(String, String)> = fwd
+                            .waf_decision
+                            .signals
+                            .iter()
+                            .map(|s| (s.category.clone(), s.rule.clone()))
+                            .collect();
+                        rt.metrics.record_waf_decision(
+                            &fwd.route_id,
+                            &format!("{:?}", fwd.waf_decision.action).to_ascii_lowercase(),
+                            &sigs,
+                        );
+                    }
+                    apply_bounded_tarpit(&rt, &fwd.route_id, fwd.tarpit_delay_ms).await;
+
+                    // Handle RFC 6455 WebSocket Upgrade seamlessly!
+                    if is_websocket_upgrade(&fwd.headers) {
+                        rt.metrics.websocket_upgrades.fetch_add(1, Ordering::Relaxed);
+                        match pool.proxy_websocket_upgrade(&mut stream, &fwd).await {
+                            Ok(st) => {
+                                let dur = req_start.elapsed().as_secs_f64();
+                                rt.metrics.record_http_request(
+                                    &fwd.route_id,
+                                    "ws",
+                                    &fwd.method,
+                                    st,
+                                    dur,
+                                );
+                            }
+                            Err(err) => {
+                                rt.metrics.record_upstream_error(&fwd.route_id, "ws", "upgrade");
+                                warn!(error = %err, route = %fwd.route_id, "WebSocket upgrade failed");
+                            }
+                        }
+                        should_close = true;
+                        break;
+                    }
+
                     rt.metrics.requests_forwarded.fetch_add(1, Ordering::Relaxed);
                     let binding = fwd.binding.clone();
                     match pool.forward(&fwd).await {
-                        Ok((status, resp_headers, resp_body)) => {
-                            let post_actions = {
-                                let mut waf = rt.waf.lock().unwrap();
-                                state.step(
-                                    Event::UpstreamResponse {
-                                        binding,
-                                        status,
-                                        headers: resp_headers,
-                                        body: resp_body,
-                                    },
-                                    &cfg,
-                                    &mut waf,
-                                )
-                            };
+                        Ok((_ep, status, resp_headers, resp_body)) => {
+                            let post_actions = state.step(
+                                Event::UpstreamResponse {
+                                    binding,
+                                    status,
+                                    headers: resp_headers,
+                                    body: resp_body,
+                                },
+                                &cfg,
+                                &rt.waf,
+                            );
                             for pa in post_actions {
                                 match pa {
                                     Action::EmitLog(log) => {
-                                        rt.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-                                        emit_redacted_log(&log);
+                                        let dur = req_start.elapsed().as_secs_f64();
+                                        let route_label =
+                                            log.route_id.as_deref().unwrap_or("_unmatched");
+                                        rt.metrics.record_http_request(
+                                            route_label,
+                                            "h1",
+                                            &log.method,
+                                            log.status,
+                                            dur,
+                                        );
+                                        emit_structured_access_log(
+                                            &cfg.observability,
+                                            rt.loki_sink.as_ref(),
+                                            &log,
+                                            "h1",
+                                            dur * 1000.0,
+                                            Some(&fwd.client_profile),
+                                            Some(&fwd.waf_decision),
+                                            fwd.swarm_defense_active,
+                                        );
                                     }
                                     Action::SendResponse {
                                         status,
@@ -238,9 +330,9 @@ async fn handle_raw_http1_conn(
                                 }
                             }
                         }
-                        Err(err) => {
-                            rt.metrics.upstream_errors.fetch_add(1, Ordering::Relaxed);
-                            warn!(error = %err, route = %fwd.route_id, "upstream forward failed");
+                        Err((ep, kind, err)) => {
+                            rt.metrics.record_upstream_error(&fwd.route_id, &ep, kind);
+                            warn!(error = %err, route = %fwd.route_id, endpoint = %ep, "upstream forward failed");
                             let wire = format_http1_response(
                                 502,
                                 &[Header::new("Content-Type", "application/json")],
@@ -264,14 +356,16 @@ async fn handle_raw_http1_conn(
 }
 
 /// Process a framed request (from HTTP/2, HTTPS/1.1, HTTP/3, or native Cloudflare Tunnel)
-/// through the exact same `veriprox-core` Sans-IO pipeline.
+/// through the exact same lock-free `veriprox-core` Sans-IO pipeline.
 #[allow(clippy::too_many_arguments)]
 pub async fn process_framed_request(
     rt: &SharedRuntime,
     pool: &UpstreamPool,
     peer_ip: IpAddr,
     tls_sni: Option<String>,
+    tls_profile: Option<TlsClientProfile>,
     via_tunnel: bool,
+    protocol: &str,
     method: String,
     raw_target: String,
     host: String,
@@ -279,6 +373,7 @@ pub async fn process_framed_request(
     body: Vec<u8>,
     alt_svc_header: Option<String>,
 ) -> Result<(u16, Vec<Header>, Vec<u8>), String> {
+    let req_start = Instant::now();
     let verified_access = maybe_verify_access_jwt(rt, &host, &headers).await;
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let mut state = ConnState::new(
@@ -288,31 +383,46 @@ pub async fn process_framed_request(
             tls_sni,
             via_tunnel,
             verified_access,
+            client_fingerprint: tls_profile.as_ref().map(|t| t.ja4.clone()),
         },
-    );
+    )
+    .with_tls_profile(tls_profile);
 
     let cfg = rt.config.load();
-    let actions = {
-        let mut waf = rt.waf.lock().unwrap();
-        state.step(
-            Event::FramedRequest {
-                method,
-                raw_target,
-                host,
-                headers,
-                body,
-                keep_alive: false,
-            },
-            &cfg,
-            &mut waf,
-        )
-    };
+    let actions = state.step(
+        Event::FramedRequest {
+            method,
+            raw_target,
+            host,
+            headers,
+            body,
+            keep_alive: false,
+            protocol: protocol.to_string(),
+        },
+        &cfg,
+        &rt.waf,
+    );
 
     for action in actions {
         match action {
             Action::EmitLog(log) => {
-                rt.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-                emit_redacted_log(&log);
+                let dur = req_start.elapsed().as_secs_f64();
+                let route_label = log.route_id.as_deref().unwrap_or("_unmatched");
+                rt.metrics
+                    .record_http_request(route_label, protocol, &log.method, log.status, dur);
+                if log.outcome.starts_with("swarm_") {
+                    rt.metrics.record_swarm_event(route_label, &log.outcome);
+                }
+                emit_structured_access_log(
+                    &cfg.observability,
+                    rt.loki_sink.as_ref(),
+                    &log,
+                    protocol,
+                    dur * 1000.0,
+                    None,
+                    None,
+                    false,
+                );
             }
             Action::AbortConnection { reason } => {
                 rt.metrics.requests_blocked_gate.fetch_add(1, Ordering::Relaxed);
@@ -339,28 +449,60 @@ pub async fn process_framed_request(
                 return Ok((status, headers, body));
             }
             Action::ForwardUpstream(fwd) => {
+                rt.metrics
+                    .record_client_profile(fwd.client_profile.class.as_label());
+                if fwd.waf_decision.evaluated {
+                    let sigs: Vec<(String, String)> = fwd
+                        .waf_decision
+                        .signals
+                        .iter()
+                        .map(|s| (s.category.clone(), s.rule.clone()))
+                        .collect();
+                    rt.metrics.record_waf_decision(
+                        &fwd.route_id,
+                        &format!("{:?}", fwd.waf_decision.action).to_ascii_lowercase(),
+                        &sigs,
+                    );
+                }
+                apply_bounded_tarpit(rt, &fwd.route_id, fwd.tarpit_delay_ms).await;
+
                 rt.metrics.requests_forwarded.fetch_add(1, Ordering::Relaxed);
                 let binding = fwd.binding.clone();
                 match pool.forward(&fwd).await {
-                    Ok((status, resp_headers, resp_body)) => {
-                        let post_actions = {
-                            let mut waf = rt.waf.lock().unwrap();
-                            state.step(
-                                Event::UpstreamResponse {
-                                    binding,
-                                    status,
-                                    headers: resp_headers,
-                                    body: resp_body,
-                                },
-                                &cfg,
-                                &mut waf,
-                            )
-                        };
+                    Ok((_ep, status, resp_headers, resp_body)) => {
+                        let post_actions = state.step(
+                            Event::UpstreamResponse {
+                                binding,
+                                status,
+                                headers: resp_headers,
+                                body: resp_body,
+                            },
+                            &cfg,
+                            &rt.waf,
+                        );
                         for pa in post_actions {
                             match pa {
                                 Action::EmitLog(log) => {
-                                    rt.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-                                    emit_redacted_log(&log);
+                                    let dur = req_start.elapsed().as_secs_f64();
+                                    let route_label =
+                                        log.route_id.as_deref().unwrap_or("_unmatched");
+                                    rt.metrics.record_http_request(
+                                        route_label,
+                                        protocol,
+                                        &log.method,
+                                        log.status,
+                                        dur,
+                                    );
+                                    emit_structured_access_log(
+                                        &cfg.observability,
+                                        rt.loki_sink.as_ref(),
+                                        &log,
+                                        protocol,
+                                        dur * 1000.0,
+                                        Some(&fwd.client_profile),
+                                        Some(&fwd.waf_decision),
+                                        fwd.swarm_defense_active,
+                                    );
                                 }
                                 Action::SendResponse {
                                     status,
@@ -378,9 +520,9 @@ pub async fn process_framed_request(
                             }
                         }
                     }
-                    Err(err) => {
-                        rt.metrics.upstream_errors.fetch_add(1, Ordering::Relaxed);
-                        warn!(error = %err, "upstream error on framed request");
+                    Err((ep, kind, err)) => {
+                        rt.metrics.record_upstream_error(&fwd.route_id, &ep, kind);
+                        warn!(error = %err, route = %fwd.route_id, endpoint = %ep, "upstream error on framed request");
                         return Ok((
                             502,
                             vec![Header::new("Content-Type", "application/json")],
@@ -395,13 +537,21 @@ pub async fn process_framed_request(
     Ok((500, Vec::new(), Vec::new()))
 }
 
-/// Serve HTTPS (TLS 1.2/1.3, HTTP/2 + HTTP/1.1 via ALPN) and optional HTTP/3 over QUIC (`quinn` + `h3`).
+/// Serve HTTPS (TLS 1.2/1.3, HTTP/2 + HTTP/1.1 via ALPN + real TLS ClientHello JA4 profiling)
+/// and optional HTTP/3 over QUIC (`quinn` + `h3`).
 pub async fn serve_https_and_http3(
     https_cfg: veriprox_core::config::HttpsListenerConfig,
     rt: Arc<SharedRuntime>,
     pool: Arc<UpstreamPool>,
 ) -> Result<(SocketAddr, Option<SocketAddr>), String> {
     let material = load_server_tls_material(&https_cfg)?;
+    // Publish server leaf X.509 expiry to Prometheus immediately!
+    if let Some(leaf) = material.cert_chain.first() {
+        if let Some(ts) = crate::probe::parse_der_not_after_unix(leaf.as_ref()) {
+            rt.metrics.set_tls_server_cert_expiry("server_leaf", ts);
+        }
+    }
+
     let tcp_tls = build_tcp_tls_config(&material)?;
     let tcp_listener = TcpListener::bind(&https_cfg.listen)
         .await
@@ -439,7 +589,7 @@ pub async fn serve_https_and_http3(
         None
     };
 
-    info!(addr = %tcp_addr, alt_svc = ?alt_svc_header, "HTTPS (HTTP/2 + HTTP/1.1 ALPN) listener active");
+    info!(addr = %tcp_addr, alt_svc = ?alt_svc_header, "HTTPS (HTTP/2 + HTTP/1.1 ALPN + TLS JA4) listener active");
     let acceptor = TlsAcceptor::from(tcp_tls);
 
     tokio::spawn(async move {
@@ -450,23 +600,61 @@ pub async fn serve_https_and_http3(
             let alt = alt_svc_header.clone();
             tokio::spawn(async move {
                 let _ = tcp.set_nodelay(true);
+                rt_c.metrics
+                    .active_connections
+                    .fetch_add(1, Ordering::Relaxed);
+
+                // Non-consuming socket peek of raw TLS ClientHello for zero-unsafe JA4 profiling!
+                let mut hello_buf = [0u8; 1024];
+                let tls_profile = match tokio::time::timeout(
+                    Duration::from_millis(500),
+                    tcp.peek(&mut hello_buf),
+                )
+                .await
+                {
+                    Ok(Ok(n)) if n > 0 => parse_tls_client_hello_ja4(&hello_buf[..n]),
+                    _ => None,
+                };
+
                 let Ok(tls_stream) = acceptor.accept(tcp).await else {
+                    rt_c.metrics
+                        .active_connections
+                        .fetch_sub(1, Ordering::Relaxed);
                     return;
                 };
                 let sni = tls_stream.get_ref().1.server_name().map(ToString::to_string);
+                let proto = match tls_stream.get_ref().1.alpn_protocol() {
+                    Some(b"h2") => "h2",
+                    _ => "h1s",
+                };
                 let io = TokioIo::new(tls_stream);
+                let rt_svc = rt_c.clone();
                 let svc = service_fn(move |req: Request<Incoming>| {
-                    let rt_i = rt_c.clone();
+                    let rt_i = rt_svc.clone();
                     let pool_i = pool_c.clone();
                     let sni_i = sni.clone();
+                    let tls_p = tls_profile.clone();
                     let alt_i = alt.clone();
                     async move {
-                        handle_hyper_https_request(req, peer.ip(), sni_i, alt_i, rt_i, pool_i).await
+                        handle_hyper_https_request(
+                            req,
+                            peer.ip(),
+                            sni_i,
+                            tls_p,
+                            proto,
+                            alt_i,
+                            rt_i,
+                            pool_i,
+                        )
+                        .await
                     }
                 });
                 let _ = auto::Builder::new(TokioExecutor::new())
                     .serve_connection(io, svc)
                     .await;
+                rt_c.metrics
+                    .active_connections
+                    .fetch_sub(1, Ordering::Relaxed);
             });
         }
     });
@@ -474,10 +662,13 @@ pub async fn serve_https_and_http3(
     Ok((tcp_addr, quic_bound_addr))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_hyper_https_request(
     req: Request<Incoming>,
     peer_ip: IpAddr,
     tls_sni: Option<String>,
+    tls_profile: Option<TlsClientProfile>,
+    protocol: &str,
     alt_svc: Option<String>,
     rt: Arc<SharedRuntime>,
     pool: Arc<UpstreamPool>,
@@ -515,7 +706,9 @@ async fn handle_hyper_https_request(
         &pool,
         peer_ip,
         tls_sni,
+        tls_profile,
         false,
+        protocol,
         method,
         raw_target,
         host,
@@ -535,7 +728,10 @@ async fn handle_hyper_https_request(
             }
             Ok(builder.body(Full::new(Bytes::from(resp_body))).unwrap())
         }
-        Err(reason) => Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, reason)),
+        Err(reason) => Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            reason,
+        )),
     }
 }
 
@@ -612,7 +808,9 @@ async fn serve_h3_endpoint(
                         &pool_r,
                         peer_ip,
                         sni_r,
+                        None,
                         false,
+                        "h3",
                         method,
                         raw_target,
                         host,
@@ -628,7 +826,10 @@ async fn serve_h3_endpoint(
                             for h in resp_headers {
                                 if !matches!(
                                     h.lower_name.as_str(),
-                                    "connection" | "keep-alive" | "transfer-encoding" | "content-length"
+                                    "connection"
+                                        | "keep-alive"
+                                        | "transfer-encoding"
+                                        | "content-length"
                                 ) {
                                     builder = builder.header(h.name, h.value);
                                 }

@@ -157,6 +157,7 @@ fn build_test_config(upstream: SocketAddr) -> ProxyConfig {
         acme: None,
         tunnels: vec![],
         waf: GlobalWafConfig::default(),
+        observability: ObservabilityConfig::default(),
         routes: vec![
             RouteConfig {
                 id: "public-api".to_string(),
@@ -182,6 +183,9 @@ fn build_test_config(upstream: SocketAddr) -> ProxyConfig {
                         required_headers: vec![],
                     }),
                 }),
+                swarm: None,
+                mcp: None,
+                log_policy: None,
                 upstream: Some(UpstreamConfig {
                     endpoints: vec![upstream.to_string()],
                     mtls: None,
@@ -190,6 +194,7 @@ fn build_test_config(upstream: SocketAddr) -> ProxyConfig {
                     keepalive: true,
                     flush_immediately: false,
                     response_header_timeout_ms: 5000,
+                    health: None,
                 }),
                 redirect: None,
                 response_headers: BTreeMap::from([(
@@ -212,6 +217,9 @@ fn build_test_config(upstream: SocketAddr) -> ProxyConfig {
                     mode: Some(WafAction::ShadowLog),
                     schema: None,
                 }),
+                swarm: None,
+                mcp: None,
+                log_policy: None,
                 upstream: Some(UpstreamConfig {
                     endpoints: vec![upstream.to_string()],
                     mtls: None,
@@ -220,6 +228,7 @@ fn build_test_config(upstream: SocketAddr) -> ProxyConfig {
                     keepalive: true,
                     flush_immediately: false,
                     response_header_timeout_ms: 5000,
+                    health: None,
                 }),
                 redirect: None,
                 response_headers: BTreeMap::new(),
@@ -239,6 +248,9 @@ fn build_test_config(upstream: SocketAddr) -> ProxyConfig {
                 require_host_eq_sni: false,
                 scrub_identity_headers: true,
                 waf: None,
+                swarm: None,
+                mcp: None,
+                log_policy: None,
                 upstream: Some(UpstreamConfig {
                     endpoints: vec![upstream.to_string()],
                     mtls: None,
@@ -247,6 +259,7 @@ fn build_test_config(upstream: SocketAddr) -> ProxyConfig {
                     keepalive: true,
                     flush_immediately: false,
                     response_header_timeout_ms: 5000,
+                    health: None,
                 }),
                 redirect: None,
                 response_headers: BTreeMap::new(),
@@ -417,6 +430,9 @@ async fn e2e_http1_routing_smuggling_waf_scrubbing_and_atomic_admin_reload() {
         require_host_eq_sni: false,
         scrub_identity_headers: true,
         waf: None,
+        swarm: None,
+        mcp: None,
+        log_policy: None,
         upstream: Some(UpstreamConfig {
             endpoints: vec![upstream.to_string()],
             mtls: None,
@@ -425,6 +441,7 @@ async fn e2e_http1_routing_smuggling_waf_scrubbing_and_atomic_admin_reload() {
             keepalive: true,
             flush_immediately: false,
             response_header_timeout_ms: 5000,
+            health: None,
         }),
         redirect: None,
         response_headers: BTreeMap::new(),
@@ -490,7 +507,9 @@ async fn e2e_native_cloudflare_tunnel_and_fail_closed_access_jwt() {
                         &pool,
                         "127.0.0.1".parse::<IpAddr>().unwrap(),
                         None,
+                        None,
                         true, // Arrived via native outbound QUIC tunnel!
+                        "tunnel",
                         method,
                         raw_target,
                         host,
@@ -695,6 +714,7 @@ async fn e2e_http2_and_http3_quic_with_alt_svc_and_pinned_mtls_upstream() {
         acme: None,
         tunnels: vec![],
         waf: GlobalWafConfig::default(),
+        observability: ObservabilityConfig::default(),
         routes: vec![RouteConfig {
             id: "mtls-api".to_string(),
             hosts: vec!["api.example.com".to_string()],
@@ -706,6 +726,9 @@ async fn e2e_http2_and_http3_quic_with_alt_svc_and_pinned_mtls_upstream() {
             require_host_eq_sni: true,
             scrub_identity_headers: true,
             waf: None,
+            swarm: None,
+            mcp: None,
+            log_policy: None,
             upstream: Some(UpstreamConfig {
                 endpoints: vec![origin_addr.to_string()],
                 mtls: Some(UpstreamMtlsConfig {
@@ -721,6 +744,7 @@ async fn e2e_http2_and_http3_quic_with_alt_svc_and_pinned_mtls_upstream() {
                 keepalive: false,
                 flush_immediately: false,
                 response_header_timeout_ms: 5000,
+                health: None,
             }),
             redirect: None,
             response_headers: BTreeMap::new(),
@@ -830,4 +854,219 @@ async fn e2e_http2_and_http3_quic_with_alt_svc_and_pinned_mtls_upstream() {
     assert_eq!(h3_body.as_slice(), b"{\"mtls\":\"verified\"}");
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn e2e_anti_swarm_mcp_profiling_websocket_and_deep_prometheus_metrics() {
+    let upstream = spawn_echo_upstream().await;
+
+    // Spawn a tiny RFC 6455 WebSocket upgrade echo server.
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = ws_listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                )
+                .await;
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            if n > 0 {
+                let _ = sock.write_all(&buf[..n]).await;
+            }
+        }
+    });
+
+    let cfg = ProxyConfig {
+        version: "v1".to_string(),
+        listeners: ListenersConfig {
+            http: Some("127.0.0.1:0".to_string()),
+            https: None,
+            admin: "127.0.0.1:0".to_string(),
+            metrics: Some("127.0.0.1:0".to_string()),
+        },
+        limits: ResourceLimits::default(),
+        trust: TrustConfig::default(),
+        acme: None,
+        tunnels: vec![],
+        waf: GlobalWafConfig::default(),
+        observability: ObservabilityConfig::default(),
+        routes: vec![
+            RouteConfig {
+                id: "mcp-guarded".to_string(),
+                hosts: vec!["mcp.example.com".to_string()],
+                path_prefixes: vec!["/".to_string()],
+                exact_paths: vec![],
+                deny_paths: vec![],
+                methods: vec!["GET".to_string(), "POST".to_string()],
+                gate: SecurityGate::Public,
+                require_host_eq_sni: false,
+                scrub_identity_headers: true,
+                waf: None,
+                swarm: Some(SwarmPolicyConfig {
+                    enabled: true,
+                    max_in_flight: Some(16),
+                    max_principal_in_flight: Some(4),
+                    request_cost: 20,
+                    principal_budget_per_window: Some(100),
+                    window_secs: 60,
+                    loop_detect_max_repeats: Some(2),
+                    global_anomaly_error_ratio_pct: Some(50),
+                    trap_paths: vec!["/.env".to_string()],
+                    mask_errors_under_pressure: true,
+                    tarpit_delay_ms: Some(10),
+                }),
+                mcp: Some(McpPolicyConfig {
+                    enabled: true,
+                    allowed_jsonrpc_methods: vec!["tools/call".to_string(), "tools/list".to_string()],
+                    allowed_tools: vec!["search_docs".to_string()],
+                    denied_tools: vec!["shell_exec".to_string()],
+                    max_prompt_bytes: Some(8192),
+                }),
+                log_policy: None,
+                upstream: Some(UpstreamConfig {
+                    endpoints: vec![upstream.to_string()],
+                    mtls: None,
+                    override_host: None,
+                    preserve_original_host_header: None,
+                    keepalive: true,
+                    flush_immediately: false,
+                    response_header_timeout_ms: 5000,
+                    health: None,
+                }),
+                redirect: None,
+                response_headers: BTreeMap::new(),
+            },
+            RouteConfig {
+                id: "ws-route".to_string(),
+                hosts: vec!["ws.example.com".to_string()],
+                path_prefixes: vec!["/".to_string()],
+                exact_paths: vec![],
+                deny_paths: vec![],
+                methods: vec!["GET".to_string()],
+                gate: SecurityGate::Public,
+                require_host_eq_sni: false,
+                scrub_identity_headers: true,
+                waf: None,
+                swarm: None,
+                mcp: None,
+                log_policy: None,
+                upstream: Some(UpstreamConfig {
+                    endpoints: vec![ws_addr.to_string()],
+                    mtls: None,
+                    override_host: None,
+                    preserve_original_host_header: None,
+                    keepalive: false,
+                    flush_immediately: true,
+                    response_header_timeout_ms: 5000,
+                    health: None,
+                }),
+                redirect: None,
+                response_headers: BTreeMap::new(),
+            },
+        ],
+    };
+
+    let rt = Arc::new(SharedRuntime::new(cfg));
+    let pool = Arc::new(UpstreamPool::new());
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    tokio::spawn(serve_http1_listener(http_listener, rt.clone(), pool.clone()));
+
+    let metrics_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics_addr = metrics_listener.local_addr().unwrap();
+    tokio::spawn(veriprox_server::admin::serve_metrics_listener(
+        metrics_listener,
+        rt.clone(),
+    ));
+
+    // 1. Allowed MCP tool `search_docs` succeeds (cost 20/100).
+    let ok_mcp = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_docs","arguments":{"q":"docs"}}}"#;
+    let req_ok = format!(
+        "POST /mcp HTTP/1.1\r\nHost: mcp.example.com\r\nUser-Agent: python-httpx/0.27\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        ok_mcp.len(),
+        std::str::from_utf8(ok_mcp).unwrap()
+    );
+    let (st, _, _) = raw_http1_exchange(http_addr, req_ok.as_bytes()).await;
+    assert_eq!(st, 200, "allowed MCP tool must succeed");
+
+    // 2. Denied MCP tool `shell_exec` blocked with 403!
+    let bad_mcp = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shell_exec","arguments":{"cmd":"id"}}}"#;
+    let req_bad = format!(
+        "POST /mcp HTTP/1.1\r\nHost: mcp.example.com\r\nUser-Agent: python-httpx/0.27\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        bad_mcp.len(),
+        std::str::from_utf8(bad_mcp).unwrap()
+    );
+    let (st, _, _) = raw_http1_exchange(http_addr, req_bad.as_bytes()).await;
+    assert_eq!(st, 403, "denied MCP tool must be blocked");
+
+    // 3. Runaway retry loop (identical request > 2 repeats) -> 429!
+    let loop_body = br#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#;
+    let req_loop = format!(
+        "POST /mcp HTTP/1.1\r\nHost: mcp.example.com\r\nUser-Agent: python-httpx/0.27\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        loop_body.len(),
+        std::str::from_utf8(loop_body).unwrap()
+    );
+    assert_eq!(raw_http1_exchange(http_addr, req_loop.as_bytes()).await.0, 200);
+    assert_eq!(raw_http1_exchange(http_addr, req_loop.as_bytes()).await.0, 200);
+    assert_eq!(
+        raw_http1_exchange(http_addr, req_loop.as_bytes()).await.0,
+        429,
+        "3rd identical repeat must trigger runaway loop circuit breaker"
+    );
+
+    // 4. Honeypot trap path `/.env` -> immediate Abort (status 0)!
+    let (st, _, _) = raw_http1_exchange(
+        http_addr,
+        b"GET /.env HTTP/1.1\r\nHost: mcp.example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st, 0, "trap path must immediately abort connection");
+
+    // 5. WebSocket 101 Switching Protocols bidirectional echo!
+    let mut ws = TcpStream::connect(http_addr).await.unwrap();
+    ws.write_all(
+        b"GET /socket HTTP/1.1\r\nHost: ws.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut ws_buf = [0u8; 512];
+    let n = ws.read(&mut ws_buf).await.unwrap();
+    let ws_head = String::from_utf8_lossy(&ws_buf[..n]);
+    assert!(
+        ws_head.starts_with("HTTP/1.1 101"),
+        "expected 101 Switching Protocols, got: {}",
+        ws_head
+    );
+    ws.write_all(b"ping-over-ws").await.unwrap();
+    let n2 = ws.read(&mut ws_buf).await.unwrap();
+    assert_eq!(&ws_buf[..n2], b"ping-over-ws");
+
+    // 6. Dedicated :2020/metrics Prometheus scrape verifies deep labeled telemetry!
+    let (st, _, prom) = raw_http1_exchange(
+        metrics_addr,
+        b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st, 200);
+    for expected_series in [
+        "veriprox_build_info{",
+        "veriprox_http_requests_total{",
+        "veriprox_http_request_duration_seconds_bucket{",
+        "veriprox_client_profiles_total{class=\"python_agent\"}",
+        "veriprox_swarm_events_total{route=\"mcp-guarded\",event=\"swarm_trap_path_abort\"}",
+        "veriprox_swarm_events_total{route=\"mcp-guarded\",event=\"swarm_runaway_loop\"}",
+        "veriprox_websocket_upgrades_total 1",
+        "veriprox_process_resident_memory_bytes ",
+    ] {
+        assert!(
+            prom.contains(expected_series),
+            "missing expected Prometheus metric '{}' in:\n{}",
+            expected_series,
+            prom
+        );
+    }
 }

@@ -65,6 +65,12 @@
     "max_trace_entries": 512,
     "max_inspect_bytes": 65536
   },
+  "observability": {
+    "metrics_allowed_cidrs": ["127.0.0.1/32", "::1/128", "10.0.0.0/8"],
+    "emit_access_logs": true,
+    "drop_healthcheck_2xx_paths": ["/healthz", "/readyz", "/health"],
+    "graceful_shutdown_secs": 15
+  },
   "routes": [
     {
       "id": "public-webhooks",
@@ -88,6 +94,19 @@
           "query_param_types": {},
           "required_headers": []
         }
+      },
+      "swarm": {
+        "enabled": true,
+        "max_in_flight": 64,
+        "max_principal_in_flight": 8,
+        "request_cost": 5,
+        "principal_budget_per_window": 500,
+        "window_secs": 60,
+        "loop_detect_max_repeats": 5,
+        "global_anomaly_error_ratio_pct": 50,
+        "trap_paths": ["/.env", "/wp-admin"],
+        "mask_errors_under_pressure": true,
+        "tarpit_delay_ms": 250
       },
       "upstream": {
         "endpoints": ["127.0.0.1:9001"],

@@ -38,3 +38,4 @@ veriprox-core = { path = "../veriprox-core" }
 veriprox-k8s = { path = "../veriprox-k8s" }
 veriprox-tunnel = { path = "../veriprox-tunnel" }
 webpki-roots.workspace = true
+x509-parser.workspace = true

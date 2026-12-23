@@ -2,8 +2,9 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use tokio::net::TcpListener;
@@ -11,7 +12,8 @@ use tracing::{error, info};
 use veriprox_core::{
     canonicalize_target, config_json_schema, explain_route, validate_config, ProxyConfig,
 };
-use veriprox_server::admin::{serve_admin_api, SharedRuntime};
+use veriprox_server::admin::{serve_admin_api, serve_metrics_listener, SharedRuntime};
+use veriprox_server::probe::spawn_background_prober;
 use veriprox_server::proxy::{serve_http1_listener, serve_https_and_http3};
 use veriprox_server::tls::inspect_acme_plan;
 use veriprox_server::upstream::UpstreamPool;
@@ -20,7 +22,7 @@ use veriprox_server::upstream::UpstreamPool;
 #[command(
     name = "veriprox",
     version,
-    about = "Agent-ready, Lean-verified, zero-unsafe HTTP/1.1 + HTTP/2 + HTTP/3 reverse proxy & K8s ingress controller"
+    about = "Agent-ready, Lean-verified, zero-unsafe HTTP/1.1 + HTTP/2 + HTTP/3 reverse proxy, anti-swarm WAF & K8s ingress controller"
 )]
 struct Cli {
     /// Path to canonical JSON configuration file.
@@ -39,11 +41,11 @@ struct Cli {
     #[arg(long)]
     k8s_crds: bool,
 
-    /// Dry-run route explanation (`METHOD HOST PATH`, e.g. `--explain POST hooks.example.com /webhooks/github`).
+    /// Dry-run route explanation (`METHOD HOST PATH`).
     #[arg(long, num_args = 3, value_names = ["METHOD", "HOST", "PATH"])]
     explain: Option<Vec<String>>,
 
-    /// Enable Kubernetes controller reconciliation mode (watches Ingress, EndpointSlice, veriprox.io CRDs).
+    /// Enable Kubernetes controller reconciliation mode.
     #[arg(long, env = "VERIPROX_K8S")]
     k8s: bool,
 
@@ -191,11 +193,17 @@ async fn main() -> ExitCode {
     }
 
     let admin_addr = cfg.listeners.admin.clone();
+    let metrics_addr = cfg.listeners.metrics.clone();
     let http_addr = cfg.listeners.http.clone();
     let https_cfg = cfg.listeners.https.clone();
+    let drain_secs = cfg.observability.graceful_shutdown_secs;
 
     let runtime = Arc::new(SharedRuntime::new(cfg.clone()));
     let pool = Arc::new(UpstreamPool::new());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    // Start background native X.509 cert expiry & active upstream/mTLS health prober.
+    spawn_background_prober(runtime.clone(), pool.clone(), shutdown_rx);
 
     // Start localhost Admin API.
     let admin_listener = match TcpListener::bind(&admin_addr).await {
@@ -212,6 +220,23 @@ async fn main() -> ExitCode {
         }
     });
 
+    // Start dedicated read-only Prometheus metrics listener (peer-CIDR gated).
+    if let Some(maddr) = metrics_addr {
+        let mlistener = match TcpListener::bind(&maddr).await {
+            Ok(l) => l,
+            Err(err) => {
+                error!(addr = %maddr, error = %err, "failed to bind dedicated metrics listener");
+                return ExitCode::from(1);
+            }
+        };
+        let rt_m = runtime.clone();
+        tokio::spawn(async move {
+            if let Err(err) = serve_metrics_listener(mlistener, rt_m).await {
+                error!(error = %err, "Metrics listener exited");
+            }
+        });
+    }
+
     // Optional Kubernetes controller mode.
     if cli.k8s {
         let rt_k8s_cfg = runtime.config.clone();
@@ -225,7 +250,7 @@ async fn main() -> ExitCode {
         });
     }
 
-    // Start HTTPS (H1/H2 + optional H3/QUIC) listener if configured.
+    // Start HTTPS (H1/H2 + TLS JA4 + optional H3/QUIC) listener if configured.
     if let Some(hcfg) = https_cfg {
         if let Err(err) = serve_https_and_http3(hcfg, runtime.clone(), pool.clone()).await {
             error!(error = %err, "failed to start HTTPS/HTTP3 listener");
@@ -251,8 +276,40 @@ async fn main() -> ExitCode {
         });
     }
 
-    info!("veriprox ready (press Ctrl-C to stop)");
-    let _ = tokio::signal::ctrl_c().await;
-    info!("shutting down gracefully");
+    info!("veriprox ready (SIGTERM/Ctrl-C triggers graceful connection drain)");
+    wait_for_shutdown_signal().await;
+
+    let _ = shutdown_tx.send(true);
+    let drain_deadline = Instant::now() + Duration::from_secs(drain_secs);
+    while runtime.metrics.active_connections.load(Ordering::Relaxed) > 0
+        && Instant::now() < drain_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    info!(
+        remaining_conns = runtime.metrics.active_connections.load(Ordering::Relaxed),
+        "veriprox graceful drain complete"
+    );
     ExitCode::SUCCESS
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let sigterm = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let sigterm = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = sigterm => {}
+    }
 }

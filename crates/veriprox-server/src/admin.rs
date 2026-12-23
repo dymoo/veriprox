@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -13,29 +13,45 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
 use veriprox_core::{canonicalize_target, explain_route, validate_config, ProxyConfig, WafEngine};
 use veriprox_tunnel::AccessJwtVerifier;
 
+use crate::logging::LokiSink;
 use crate::metrics::ProxyMetrics;
+use crate::probe::refresh_static_cert_metrics;
 
-/// Shared runtime state accessible across HTTP/1.1, HTTP/2, HTTP/3, Tunnel, K8s, and Admin API.
+/// Shared lock-free runtime state across HTTP/1.1, HTTP/2, HTTP/3, Tunnel, K8s, Metrics, and Admin API.
 pub struct SharedRuntime {
     pub config: Arc<ArcSwap<ProxyConfig>>,
-    pub waf: Arc<StdMutex<WafEngine>>,
+    /// Lock-free prefilter + 64-way sharded behavioral/swarm WAF engine (NO outer Mutex!).
+    pub waf: Arc<WafEngine>,
     pub metrics: Arc<ProxyMetrics>,
     pub access_verifier: AccessJwtVerifier,
+    pub loki_sink: Option<LokiSink>,
+    /// Bounded semaphore capping concurrent adaptive tarpit slots so tarpitting can never exhaust sockets.
+    pub tarpit_semaphore: Arc<Semaphore>,
 }
 
 impl SharedRuntime {
     pub fn new(initial: ProxyConfig) -> Self {
-        let waf = WafEngine::new(&initial.waf);
-        Self {
-            config: Arc::new(ArcSwap::from_pointee(initial)),
-            waf: Arc::new(StdMutex::new(waf)),
+        let waf = Arc::new(WafEngine::new(&initial.waf));
+        let loki_sink = initial
+            .observability
+            .loki_push_url
+            .clone()
+            .map(LokiSink::spawn);
+        let rt = Self {
+            config: Arc::new(ArcSwap::from_pointee(initial.clone())),
+            waf,
             metrics: Arc::new(ProxyMetrics::default()),
             access_verifier: AccessJwtVerifier::new(),
-        }
+            loki_sink,
+            tarpit_semaphore: Arc::new(Semaphore::new(128)),
+        };
+        refresh_static_cert_metrics(&initial, &rt);
+        rt
     }
 
     pub fn with_access_verifier(mut self, verifier: AccessJwtVerifier) -> Self {
@@ -44,11 +60,15 @@ impl SharedRuntime {
     }
 
     /// Atomically replace the live configuration with automatic rollback on invalid config.
-    pub fn atomic_reload(&self, candidate: ProxyConfig) -> Result<(), Vec<veriprox_core::ValidationError>> {
+    pub fn atomic_reload(
+        &self,
+        candidate: ProxyConfig,
+    ) -> Result<(), Vec<veriprox_core::ValidationError>> {
         match validate_config(&candidate) {
             Ok(()) => {
+                refresh_static_cert_metrics(&candidate, self);
                 self.config.store(Arc::new(candidate));
-                self.metrics.config_reloads_ok.fetch_add(1, Ordering::Relaxed);
+                self.metrics.record_reload_ok();
                 Ok(())
             }
             Err(errs) => {
@@ -58,6 +78,58 @@ impl SharedRuntime {
                 Err(errs)
             }
         }
+    }
+}
+
+/// Serve the dedicated read-only Prometheus `/metrics`, `/healthz`, and `/readyz` listener
+/// (e.g. `:2020`), strictly enforcing `observability.metrics_allowed_cidrs` on transport peer IP.
+pub async fn serve_metrics_listener(
+    listener: TcpListener,
+    runtime: Arc<SharedRuntime>,
+) -> Result<(), String> {
+    let local = listener.local_addr().map_err(|e| e.to_string())?;
+    info!(addr = %local, "dedicated Prometheus metrics/health listener active");
+
+    loop {
+        let (stream, peer) = listener.accept().await.map_err(|e| e.to_string())?;
+        let rt = runtime.clone();
+        tokio::spawn(async move {
+            let peer_ip = peer.ip();
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let rt = rt.clone();
+                async move {
+                    let path = req.uri().path();
+                    let resp = match path {
+                        "/healthz" | "/readyz" => json_resp(StatusCode::OK, &json!({"status": "ok"})),
+                        "/metrics" => {
+                            let cfg = rt.config.load();
+                            let allowed = cfg
+                                .observability
+                                .metrics_allowed_cidrs
+                                .iter()
+                                .any(|c| c.contains(&peer_ip));
+                            if !allowed {
+                                json_resp(
+                                    StatusCode::FORBIDDEN,
+                                    &json!({"error": "metrics_peer_denied"}),
+                                )
+                            } else {
+                                let text = rt.metrics.render_prometheus(&rt.waf);
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("Content-Type", "text/plain; version=0.0.4")
+                                    .body(Full::new(Bytes::from(text)))
+                                    .unwrap()
+                            }
+                        }
+                        _ => json_resp(StatusCode::NOT_FOUND, &json!({"error": "not_found"})),
+                    };
+                    Ok::<_, std::convert::Infallible>(resp)
+                }
+            });
+            let _ = http1::Builder::new().serve_connection(io, svc).await;
+        });
     }
 }
 
@@ -101,6 +173,7 @@ async fn handle_admin_request(
                 &json!({
                     "status": "ok",
                     "version": cfg.version,
+                    "config_generation": rt.metrics.config_generation.load(Ordering::Relaxed),
                     "routes": cfg.routes.len(),
                     "tunnels": cfg.tunnels.len(),
                     "waf_enabled": cfg.waf.enabled,
@@ -112,7 +185,7 @@ async fn handle_admin_request(
             json_resp(StatusCode::OK, &**cfg)
         }
         (Method::GET, "/metrics") => {
-            let text = rt.metrics.render_prometheus();
+            let text = rt.metrics.render_prometheus(&rt.waf);
             Response::builder()
                 .status(StatusCode::OK)
                 .header("Content-Type", "text/plain; version=0.0.4")
@@ -120,7 +193,7 @@ async fn handle_admin_request(
                 .unwrap()
         }
         (Method::GET, "/waf/traces") => {
-            let traces = rt.waf.lock().unwrap().recent_traces();
+            let traces = rt.waf.recent_traces();
             json_resp(StatusCode::OK, &json!({ "traces": traces }))
         }
         (Method::GET, "/explain") => {
@@ -182,6 +255,7 @@ async fn handle_admin_request(
                     StatusCode::OK,
                     &json!({
                         "status": "reloaded",
+                        "generation": rt.metrics.config_generation.load(Ordering::Relaxed),
                         "routes": rt.config.load().routes.len(),
                     }),
                 ),
@@ -233,6 +307,7 @@ async fn handle_admin_request(
                     StatusCode::OK,
                     &json!({
                         "status": "patched",
+                        "generation": rt.metrics.config_generation.load(Ordering::Relaxed),
                         "routes": rt.config.load().routes.len(),
                     }),
                 ),
@@ -249,7 +324,6 @@ async fn handle_admin_request(
     }
 }
 
-/// RFC 7396 JSON Merge Patch for atomic `PATCH /config` updates.
 fn json_merge_patch(target: &mut Value, patch: &Value) {
     if let Value::Object(patch_map) = patch {
         if !target.is_object() {
