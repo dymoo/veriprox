@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/veriprox-core",
+    "crates/veriprox-tunnel",
+    "crates/veriprox-k8s",
+    "crates/veriprox-server",
+    "benches/loadgen",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/dymoo/veriprox"
+rust-version = "1.82"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+aho-corasick = "1.1"
+arc-swap = "1.7"
+base64 = "0.22"
+bytes = "1.9"
+clap = { version = "4.5", features = ["derive", "env"] }
+futures = "0.3"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+http = "1.2"
+http-body-util = "0.1"
+hyper = { version = "1.5", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+ipnet = { version = "2.10", features = ["serde"] }
+jsonwebtoken = "9.3"
+k8s-openapi = { version = "0.23", features = ["v1_31"] }
+kube = { version = "0.96", features = ["runtime", "derive", "client", "rustls-tls"], default-features = false }
+quinn = "0.11"
+rcgen = "0.13"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2.2"
+schemars = { version = "0.8", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.42", features = ["full"] }
+tokio-rustls = "0.26"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+webpki-roots = "0.26"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
