@@ -1,0 +1,153 @@
+{
+  "version": "v1",
+  "listeners": {
+    "http": "127.0.0.1:8080",
+    "https": {
+      "listen": "127.0.0.1:8443",
+      "enable_http3": true,
+      "quic_listen": "127.0.0.1:8443",
+      "alt_svc_max_age": 86400,
+      "self_signed_dev": true
+    },
+    "admin": "127.0.0.1:2019",
+    "metrics": "127.0.0.1:2020"
+  },
+  "limits": {
+    "max_header_bytes": 16384,
+    "max_header_count": 64,
+    "max_request_line_bytes": 8192,
+    "max_body_bytes": 2097152,
+    "max_chunk_size": 1048576,
+    "max_keepalive_requests": 1000,
+    "max_connections": 4096
+  },
+  "trust": {
+    "owner_cidrs": ["127.0.0.1/32", "::1/128", "192.0.2.0/24"],
+    "internal_cidrs": ["127.0.0.1/32", "::1/128", "10.0.0.0/8", "192.0.2.0/24"],
+    "tunnel_cidrs": ["127.0.0.1/32", "::1/128"],
+    "never_public_hosts": [
+      "admin.",
+      "k8s-api.",
+      "prometheus.",
+      "alertmanager.",
+      "pgadmin.",
+      "metrics."
+    ],
+    "extra_redacted_headers": ["x-internal-api-secret"],
+    "extra_redacted_query_params": ["session_secret"]
+  },
+  "acme": {
+    "provider": "cloudflare_dns01",
+    "email": "ops@example.com",
+    "directory_url": "https://acme-v02.api.letsencrypt.org/directory",
+    "domains": ["example.com", "*.internal.example.com"],
+    "dns_token_env": "CLOUDFLARE_DNS_API_TOKEN",
+    "storage_dir": "/var/lib/veriprox/acme"
+  },
+  "tunnels": [
+    {
+      "name": "edge-web",
+      "tunnel_id": "00000000-0000-0000-0000-000000000001",
+      "account_tag": "00000000000000000000000000000000",
+      "tunnel_secret_env": "CLOUDFLARE_TUNNEL_SECRET",
+      "transport": "quic",
+      "ha_connections": 4,
+      "private_hostnames": ["mcp.internal.example.com"]
+    }
+  ],
+  "waf": {
+    "enabled": true,
+    "default_action": "block",
+    "throttle_threshold": 40,
+    "block_threshold": 70,
+    "abort_threshold": 100,
+    "max_behavior_entries": 8192,
+    "max_trace_entries": 512,
+    "max_inspect_bytes": 65536
+  },
+  "routes": [
+    {
+      "id": "public-webhooks",
+      "hosts": ["hooks.example.com"],
+      "path_prefixes": ["/webhooks"],
+      "deny_paths": ["/webhooks/internal"],
+      "methods": ["POST"],
+      "gate": { "type": "tunnel_only" },
+      "require_host_eq_sni": true,
+      "scrub_identity_headers": true,
+      "waf": {
+        "enabled": true,
+        "mode": "block",
+        "schema": {
+          "allowed_content_types": ["application/json"],
+          "max_json_depth": 12,
+          "max_json_keys": 256,
+          "max_body_bytes": 2097152,
+          "block_proto_pollution": true,
+          "reject_duplicate_query_params": true,
+          "query_param_types": {},
+          "required_headers": []
+        }
+      },
+      "upstream": {
+        "endpoints": ["127.0.0.1:9001"],
+        "keepalive": true,
+        "flush_immediately": true,
+        "response_header_timeout_ms": 30000
+      },
+      "response_headers": {
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer"
+      }
+    },
+    {
+      "id": "access-portal-app",
+      "hosts": ["portal.example.com"],
+      "path_prefixes": ["/"],
+      "deny_paths": ["/debug"],
+      "methods": ["GET", "POST", "PUT", "DELETE"],
+      "gate": {
+        "type": "access_gated",
+        "team_name": "example-org",
+        "aud_tags": ["0000000000000000000000000000000000000000000000000000000000000001"],
+        "require_tunnel": true
+      },
+      "require_host_eq_sni": true,
+      "scrub_identity_headers": true,
+      "upstream": {
+        "endpoints": ["127.0.0.1:9002"],
+        "keepalive": true,
+        "flush_immediately": false,
+        "response_header_timeout_ms": 30000
+      }
+    },
+    {
+      "id": "owner-internal-console",
+      "hosts": ["console.internal.example.com"],
+      "path_prefixes": ["/"],
+      "gate": { "type": "owner_only" },
+      "require_host_eq_sni": true,
+      "scrub_identity_headers": true,
+      "upstream": {
+        "endpoints": ["127.0.0.1:9003"],
+        "keepalive": true,
+        "flush_immediately": false,
+        "response_header_timeout_ms": 30000
+      }
+    },
+    {
+      "id": "legacy-redirect",
+      "hosts": ["old.example.com"],
+      "path_prefixes": ["/"],
+      "gate": { "type": "public" },
+      "require_host_eq_sni": true,
+      "scrub_identity_headers": true,
+      "redirect": {
+        "status": 301,
+        "target": "https://example.com",
+        "preserve_path_query": true
+      }
+    }
+  ]
+}
