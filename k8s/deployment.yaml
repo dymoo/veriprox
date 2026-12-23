@@ -1,0 +1,95 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: veriprox
+  namespace: veriprox-system
+  labels:
+    app.kubernetes.io/name: veriprox
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: veriprox
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: veriprox
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "2019"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: veriprox-controller
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: veriprox
+          image: ghcr.io/dymoo/veriprox:0.1.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--config=/etc/veriprox/config.json"
+            - "--k8s"
+            - "--k8s-interval-secs=5"
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+            - name: http3
+              containerPort: 8443
+              protocol: UDP
+            - name: admin
+              containerPort: 2019
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 32Mi
+            limits:
+              cpu: 1000m
+              memory: 128Mi
+          volumeMounts:
+            - name: base-config
+              mountPath: /etc/veriprox/config.json
+              subPath: config.json
+              readOnly: true
+            - name: tls-cert
+              mountPath: /etc/veriprox/tls
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: base-config
+          configMap:
+            name: veriprox-base-config
+        - name: tls-cert
+          secret:
+            secretName: veriprox-tls
+            optional: true
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi

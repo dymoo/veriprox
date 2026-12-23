@@ -1,0 +1,39 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: veriprox-default-deny
+  namespace: veriprox-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: veriprox
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 8443
+        - protocol: UDP
+          port: 8443
+  egress:
+    # DNS resolution
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Kubernetes API server + Cloudflare Tunnel QUIC/HTTPS edge + cluster pod backends
+    - ports:
+        - protocol: TCP
+          port: 443
+        - protocol: UDP
+          port: 7844
+        - protocol: TCP
+          port: 6443
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 8443

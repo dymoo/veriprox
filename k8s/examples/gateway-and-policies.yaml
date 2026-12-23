@@ -1,0 +1,53 @@
+apiVersion: veriprox.io/v1alpha1
+kind: WafPolicy
+metadata:
+  name: strict-webhook-waf
+  namespace: apps
+spec:
+  enabled: true
+  mode: block
+  schema:
+    allowed_content_types:
+      - application/json
+    max_json_depth: 12
+    max_json_keys: 256
+    max_body_bytes: 2097152
+    block_proto_pollution: true
+    reject_duplicate_query_params: true
+---
+apiVersion: veriprox.io/v1alpha1
+kind: EdgePolicy
+metadata:
+  name: webhooks-edge-policy
+  namespace: apps
+spec:
+  targetRef:
+    kind: Ingress
+    name: webhooks-ingress
+  gate:
+    mode: tunnel_only
+  requireHostEqSni: true
+  allowedMethods:
+    - POST
+  denyPaths:
+    - /webhooks/internal
+  wafPolicyRef: strict-webhook-waf
+  responseHeaders:
+    Strict-Transport-Security: "max-age=31536000; includeSubDomains"
+    X-Content-Type-Options: "nosniff"
+    Referrer-Policy: "no-referrer"
+---
+apiVersion: veriprox.io/v1alpha1
+kind: TunnelRoute
+metadata:
+  name: edge-web-tunnel
+  namespace: veriprox-system
+spec:
+  tunnelName: edge-web
+  tunnelId: "00000000-0000-0000-0000-000000000001"
+  accountTag: "00000000000000000000000000000000"
+  tunnelSecretEnv: CLOUDFLARE_TUNNEL_SECRET
+  transport: quic
+  haConnections: 4
+  privateHostnames:
+    - mcp.internal.example.com

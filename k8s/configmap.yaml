@@ -1,0 +1,32 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: veriprox-base-config
+  namespace: veriprox-system
+data:
+  config.json: |
+    {
+      "version": "v1",
+      "listeners": {
+        "http": "0.0.0.0:8080",
+        "https": {
+          "listen": "0.0.0.0:8443",
+          "enable_http3": true,
+          "quic_listen": "0.0.0.0:8443",
+          "alt_svc_max_age": 86400,
+          "cert_pem_path": "/etc/veriprox/tls/tls.crt",
+          "key_pem_path": "/etc/veriprox/tls/tls.key"
+        },
+        "admin": "127.0.0.1:2019"
+      },
+      "trust": {
+        "owner_cidrs": ["127.0.0.1/32", "::1/128", "192.0.2.0/24"],
+        "internal_cidrs": ["127.0.0.1/32", "::1/128", "10.0.0.0/8"],
+        "tunnel_cidrs": ["127.0.0.1/32", "::1/128"]
+      },
+      "waf": {
+        "enabled": true,
+        "default_action": "block"
+      },
+      "routes": []
+    }

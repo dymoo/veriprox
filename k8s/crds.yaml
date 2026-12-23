@@ -1,0 +1,302 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: edgepolicies.veriprox.io
+spec:
+  group: veriprox.io
+  names:
+    categories: []
+    kind: EdgePolicy
+    plural: edgepolicies
+    shortNames:
+    - epol
+    singular: edgepolicy
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns: []
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for EdgePolicySpec via `CustomResource`
+        properties:
+          spec:
+            description: Strictly typed Kubernetes CRD (`veriprox.io/v1alpha1`, kind `EdgePolicy`) attaching zero-trust security gates, pinned mTLS upstream policy, path/method allowlists, identity-header scrubbing, and response headers to a Gateway API `HTTPRoute` or `Ingress`.
+            properties:
+              allowedMethods:
+                default: []
+                description: Explicitly allowed HTTP methods (empty = all standard methods).
+                items:
+                  type: string
+                type: array
+              denyPaths:
+                default: []
+                description: Explicitly denied path prefixes (always override allowlists).
+                items:
+                  type: string
+                type: array
+              gate:
+                description: Zero-trust security gate (`public`, `owner_only`, `internal_only`, `tunnel_only`, `access_gated`).
+                properties:
+                  audTags:
+                    default: []
+                    description: Allowed Cloudflare Access AUD tags (required when `mode == "access_gated"`).
+                    items:
+                      type: string
+                    type: array
+                  mode:
+                    description: 'Gate mode: `"public"`, `"owner_only"`, `"internal_only"`, `"tunnel_only"`, or `"access_gated"`.'
+                    type: string
+                  requireTunnel:
+                    default: true
+                    description: Require traffic to arrive over native tunnel when `mode == "access_gated"`.
+                    type: boolean
+                  teamName:
+                    description: Cloudflare Access team name (required when `mode == "access_gated"`).
+                    nullable: true
+                    type: string
+                required:
+                - mode
+                type: object
+              overrideHost:
+                description: Optional upstream `Host` header override.
+                nullable: true
+                type: string
+              preserveOriginalHostHeader:
+                description: Optional header name to preserve the client's original `Host`.
+                nullable: true
+                type: string
+              requireHostEqSni:
+                default: true
+                description: Enforce HTTP `Host == TLS SNI`.
+                type: boolean
+              responseHeaders:
+                additionalProperties:
+                  type: string
+                default: {}
+                description: Extra security headers appended to responses.
+                type: object
+              targetRef:
+                description: Target route or Ingress name in the same namespace.
+                properties:
+                  kind:
+                    description: Target kind (`"HTTPRoute"`, `"GRPCRoute"`, or `"Ingress"`).
+                    type: string
+                  name:
+                    description: Target object name in the same namespace.
+                    type: string
+                required:
+                - kind
+                - name
+                type: object
+              upstreamMtls:
+                additionalProperties: false
+                description: Optional pinned mTLS configuration to the upstream backend.
+                nullable: true
+                properties:
+                  client_cert_pem_path:
+                    description: PEM file path for the client leaf certificate.
+                    type: string
+                  client_key_pem_path:
+                    description: PEM file path for the client leaf private key.
+                    type: string
+                  enforce_host_eq_sni:
+                    default: true
+                    description: Enforce upstream HTTP `Host == TLS SNI`.
+                    type: boolean
+                  require_exact_san:
+                    default: true
+                    description: 'Must be true: exact SAN verification is always enforced (never insecure skip verify).'
+                    type: boolean
+                  server_ca_pem_path:
+                    description: PEM file path for the pinned per-origin server issuing CA.
+                    type: string
+                  server_name:
+                    description: Exact TLS SNI and expected certificate DNS SAN.
+                    type: string
+                required:
+                - client_cert_pem_path
+                - client_key_pem_path
+                - server_ca_pem_path
+                - server_name
+                type: object
+              wafPolicyRef:
+                description: Optional reference to a `WafPolicy` in the same namespace.
+                nullable: true
+                type: string
+            required:
+            - gate
+            - targetRef
+            type: object
+        required:
+        - spec
+        title: EdgePolicy
+        type: object
+    served: true
+    storage: true
+    subresources: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: wafpolicies.veriprox.io
+spec:
+  group: veriprox.io
+  names:
+    categories: []
+    kind: WafPolicy
+    plural: wafpolicies
+    shortNames:
+    - wpol
+    singular: wafpolicy
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns: []
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for WafPolicySpec via `CustomResource`
+        properties:
+          spec:
+            description: Strictly typed Kubernetes CRD (`veriprox.io/v1alpha1`, kind `WafPolicy`) configuring Day-0 O(n) WAF mode and positive-security API schema constraints.
+            properties:
+              enabled:
+                default: true
+                type: boolean
+              mode:
+                enum:
+                - allow
+                - shadow_log
+                - throttle
+                - block
+                - abort
+                nullable: true
+                type: string
+              schema:
+                additionalProperties: false
+                nullable: true
+                properties:
+                  allowed_content_types:
+                    default: []
+                    description: Allowed `Content-Type` media prefixes (e.g. `["application/json"]`).
+                    items:
+                      type: string
+                    type: array
+                  block_proto_pollution:
+                    default: true
+                    description: Reject `__proto__`, `constructor`, and `prototype` keys in JSON payloads.
+                    type: boolean
+                  max_body_bytes:
+                    description: Per-route body byte cap (tighter than global limit).
+                    format: uint
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  max_json_depth:
+                    description: Maximum JSON nesting depth (blocks JSON bombs).
+                    format: uint
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  max_json_keys:
+                    description: Maximum total JSON object keys across the payload.
+                    format: uint
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  query_param_types:
+                    additionalProperties:
+                      enum:
+                      - string
+                      - int
+                      - bool
+                      - uuid
+                      - alphanumeric
+                      type: string
+                    default: {}
+                    description: Strict query parameter type expectations.
+                    type: object
+                  reject_duplicate_query_params:
+                    default: true
+                    description: Reject duplicate query parameter keys (prevents HTTP Parameter Pollution).
+                    type: boolean
+                  required_headers:
+                    default: []
+                    description: Headers that must be present and non-empty.
+                    items:
+                      type: string
+                    type: array
+                type: object
+            type: object
+        required:
+        - spec
+        title: WafPolicy
+        type: object
+    served: true
+    storage: true
+    subresources: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: tunnelroutes.veriprox.io
+spec:
+  group: veriprox.io
+  names:
+    categories: []
+    kind: TunnelRoute
+    plural: tunnelroutes
+    shortNames:
+    - troute
+    singular: tunnelroute
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns: []
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for TunnelRouteSpec via `CustomResource`
+        properties:
+          spec:
+            description: Strictly typed Kubernetes CRD (`veriprox.io/v1alpha1`, kind `TunnelRoute`) declaring native outbound Cloudflare Tunnel connectors and private hostname routes directly in K8s.
+            properties:
+              accountTag:
+                description: Cloudflare Account tag.
+                type: string
+              haConnections:
+                default: 4
+                description: Number of HA connections to edge.
+                format: uint8
+                minimum: 0.0
+                type: integer
+              privateHostnames:
+                default: []
+                description: Private hostnames (e.g., internal MCP/service routes) exposed over this tunnel.
+                items:
+                  type: string
+                type: array
+              transport:
+                default: quic
+                description: Transport (`"quic"` or `"http2"`).
+                type: string
+              tunnelId:
+                description: Cloudflare Tunnel UUID.
+                type: string
+              tunnelName:
+                description: Logical tunnel connector name.
+                type: string
+              tunnelSecretEnv:
+                description: Environment variable name (injected from a K8s Secret) holding the tunnel secret.
+                type: string
+            required:
+            - accountTag
+            - tunnelId
+            - tunnelName
+            - tunnelSecretEnv
+            type: object
+        required:
+        - spec
+        title: TunnelRoute
+        type: object
+    served: true
+    storage: true
+    subresources: {}
