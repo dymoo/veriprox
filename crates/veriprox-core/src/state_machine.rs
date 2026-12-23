@@ -4,12 +4,14 @@ use std::collections::BTreeMap;
 
 use crate::canonical::{canonicalize_target, CanonicalTarget};
 use crate::config::{ProxyConfig, RouteConfig, UpstreamConfig, WafAction};
+use crate::fingerprint::{profile_http_client, ClientProfile, TlsClientProfile};
 use crate::http1::{parse_http1_head, ChunkedDecoder, Framing, Header, ParseError, ParsedHttp1Head};
 use crate::router::{match_route, RouteMatchOutcome};
 use crate::security::{
     build_redacted_log, evaluate_security_gate, is_identity_or_forwarding_header,
     scrub_identity_headers, GateDecision, RedactedLogRecord, TransportMeta,
 };
+use crate::waf::swarm::SwarmVerdict;
 use crate::waf::{WafDecision, WafEngine};
 
 /// Upstream pool isolation key: binds an in-flight upstream response strictly to
@@ -34,6 +36,7 @@ pub enum Event {
         headers: Vec<Header>,
         body: Vec<u8>,
         keep_alive: bool,
+        protocol: String,
     },
     /// Upstream response received for a specific in-flight binding.
     UpstreamResponse {
@@ -58,12 +61,16 @@ pub struct ForwardRequest {
     pub headers: Vec<Header>,
     pub body: Vec<u8>,
     pub waf_decision: WafDecision,
+    pub client_profile: ClientProfile,
+    pub swarm_defense_active: bool,
+    pub tarpit_delay_ms: u64,
     pub response_headers: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// Forward a validated, canonicalized, gate-authorized, WAF-inspected, identity-scrubbed request.
+    /// Forward a validated, canonicalized, gate-authorized, swarm-admitted, WAF-inspected,
+    /// identity-scrubbed request.
     ForwardUpstream(ForwardRequest),
     /// Send a synthetic or upstream HTTP response back to the client.
     SendResponse {
@@ -100,18 +107,24 @@ pub enum ConnPhase {
         query_params: Vec<(String, String)>,
         safe_req_headers: Vec<Header>,
         response_headers: BTreeMap<String, String>,
+        waf_enabled: bool,
         waf_alerted: bool,
+        swarm_enabled: bool,
+        swarm_defense_active: bool,
+        mask_errors_under_pressure: bool,
+        principal_key: String,
     },
     Closed,
 }
 
-/// Pure Sans-IO per-connection state machine (`step(&mut ConnState, Event) -> Vec<Action>`).
+/// Pure Sans-IO per-connection state machine (`step(&mut ConnState, Event, &ProxyConfig, &WafEngine) -> Vec<Action>`).
 ///
 /// Mirrors `Veriprox.StateMachine` in `proofs/Veriprox/StateMachine.lean`.
 #[derive(Debug, Clone)]
 pub struct ConnState {
     pub conn_id: u64,
     pub meta: TransportMeta,
+    pub tls_profile: Option<TlsClientProfile>,
     pub phase: ConnPhase,
     pub recv_buf: Vec<u8>,
     pub requests_handled: usize,
@@ -123,6 +136,7 @@ impl ConnState {
         Self {
             conn_id,
             meta,
+            tls_profile: None,
             phase: ConnPhase::ReadingHead,
             recv_buf: Vec::new(),
             requests_handled: 0,
@@ -130,23 +144,39 @@ impl ConnState {
         }
     }
 
+    pub fn with_tls_profile(mut self, profile: Option<TlsClientProfile>) -> Self {
+        if let Some(p) = &profile {
+            if self.meta.client_fingerprint.is_none() {
+                self.meta.client_fingerprint = Some(p.ja4.clone());
+            }
+        }
+        self.tls_profile = profile;
+        self
+    }
+
     pub fn is_closed(&self) -> bool {
         matches!(self.phase, ConnPhase::Closed)
     }
 
-    /// Advance the pure Sans-IO state machine by one event.
-    pub fn step(
-        &mut self,
-        event: Event,
-        cfg: &ProxyConfig,
-        waf: &mut WafEngine,
-    ) -> Vec<Action> {
+    /// Advance the pure Sans-IO state machine by one event (lock-free on WAF-off routes).
+    pub fn step(&mut self, event: Event, cfg: &ProxyConfig, waf: &WafEngine) -> Vec<Action> {
         if matches!(self.phase, ConnPhase::Closed) {
             return Vec::new();
         }
 
         match event {
             Event::ClientClosed => {
+                // Ensure any held swarm concurrency slot is released on premature client disconnect.
+                if let ConnPhase::AwaitingUpstream {
+                    binding,
+                    swarm_enabled: true,
+                    principal_key,
+                    ..
+                } = &self.phase
+                {
+                    waf.swarm
+                        .release_and_record(&binding.route_id, principal_key, 499, 0);
+                }
                 self.phase = ConnPhase::Closed;
                 self.recv_buf.clear();
                 Vec::new()
@@ -159,6 +189,7 @@ impl ConnState {
                 headers,
                 body,
                 keep_alive,
+                protocol,
             } => {
                 if !matches!(self.phase, ConnPhase::ReadingHead) {
                     self.phase = ConnPhase::Closed;
@@ -179,6 +210,7 @@ impl ConnState {
                     &method,
                     &raw_target,
                     &host,
+                    &protocol,
                     &headers,
                     body,
                     keep_alive,
@@ -195,12 +227,7 @@ impl ConnState {
         }
     }
 
-    fn on_client_bytes(
-        &mut self,
-        chunk: Vec<u8>,
-        cfg: &ProxyConfig,
-        waf: &mut WafEngine,
-    ) -> Vec<Action> {
+    fn on_client_bytes(&mut self, chunk: Vec<u8>, cfg: &ProxyConfig, waf: &WafEngine) -> Vec<Action> {
         let max_buf = cfg
             .limits
             .max_request_line_bytes
@@ -222,8 +249,16 @@ impl ConnState {
         self.recv_buf.extend_from_slice(&chunk);
 
         match &mut self.phase {
-            ConnPhase::AwaitingUpstream { .. } => {
-                // Reject pipelined smuggling attempts while upstream response is in flight.
+            ConnPhase::AwaitingUpstream {
+                binding,
+                swarm_enabled,
+                principal_key,
+                ..
+            } => {
+                if *swarm_enabled {
+                    waf.swarm
+                        .release_and_record(&binding.route_id, principal_key, 400, 0);
+                }
                 self.phase = ConnPhase::Closed;
                 self.recv_buf.clear();
                 vec![Action::AbortConnection {
@@ -255,6 +290,7 @@ impl ConnState {
                             &head.method,
                             &head.raw_target,
                             &head.host,
+                            &head.version,
                             &head.headers,
                             Vec::new(),
                             head.keep_alive,
@@ -268,6 +304,7 @@ impl ConnState {
                                     &head.method,
                                     &head.raw_target,
                                     &head.host,
+                                    &head.version,
                                     &head.headers,
                                     body,
                                     head.keep_alive,
@@ -321,6 +358,7 @@ impl ConnState {
                         &head.method,
                         &head.raw_target,
                         &head.host,
+                        &head.version,
                         &head.headers,
                         body,
                         head.keep_alive,
@@ -336,7 +374,7 @@ impl ConnState {
         }
     }
 
-    fn drain_chunked(&mut self, cfg: &ProxyConfig, waf: &mut WafEngine) -> Vec<Action> {
+    fn drain_chunked(&mut self, cfg: &ProxyConfig, waf: &WafEngine) -> Vec<Action> {
         let mut finished_req = None;
         if let ConnPhase::ReadingChunkedBody {
             head,
@@ -371,6 +409,7 @@ impl ConnState {
                 &head.method,
                 &head.raw_target,
                 &head.host,
+                &head.version,
                 &head.headers,
                 body,
                 head.keep_alive,
@@ -388,14 +427,16 @@ impl ConnState {
         method: &str,
         raw_target: &str,
         host: &str,
+        protocol: &str,
         headers: &[Header],
         body: Vec<u8>,
         keep_alive: bool,
         cfg: &ProxyConfig,
-        waf: &mut WafEngine,
+        waf: &WafEngine,
     ) -> Vec<Action> {
         self.requests_handled = self.requests_handled.saturating_add(1);
-        let allow_keep_alive = keep_alive && self.requests_handled < cfg.limits.max_keepalive_requests;
+        let allow_keep_alive =
+            keep_alive && self.requests_handled < cfg.limits.max_keepalive_requests;
 
         // Stage 1: Anti-evasion bounded canonicalization front gate.
         let target: CanonicalTarget = match canonicalize_target(raw_target) {
@@ -419,8 +460,11 @@ impl ConnState {
                     Action::SendResponse {
                         status: 400,
                         headers: vec![Header::new("Content-Type", "application/json")],
-                        body: format!("{{\"error\":\"canonicalization_rejected\",\"detail\":\"{}\"}}", err)
-                            .into_bytes(),
+                        body: format!(
+                            "{{\"error\":\"canonicalization_rejected\",\"detail\":\"{}\"}}",
+                            err
+                        )
+                        .into_bytes(),
                         close_after: true,
                     },
                 ];
@@ -443,7 +487,7 @@ impl ConnState {
                     "path_denied",
                     &cfg.trust,
                 );
-                waf.record_response_status(self.meta.peer_ip, &r.id, 403, false);
+                waf.record_response_status(cfg.waf.enabled, self.meta.peer_ip, &r.id, 403, false);
                 if !allow_keep_alive {
                     self.phase = ConnPhase::Closed;
                 }
@@ -496,7 +540,13 @@ impl ConnState {
                     "route_not_found",
                     &cfg.trust,
                 );
-                waf.record_response_status(self.meta.peer_ip, "__unmatched__", 404, false);
+                waf.record_response_status(
+                    cfg.waf.enabled,
+                    self.meta.peer_ip,
+                    "__unmatched__",
+                    404,
+                    false,
+                );
                 if !allow_keep_alive {
                     self.phase = ConnPhase::Closed;
                 }
@@ -528,7 +578,13 @@ impl ConnState {
                     reason,
                     &cfg.trust,
                 );
-                waf.record_response_status(self.meta.peer_ip, &route.id, 403, false);
+                waf.record_response_status(
+                    cfg.waf.enabled,
+                    self.meta.peer_ip,
+                    &route.id,
+                    403,
+                    false,
+                );
                 if !allow_keep_alive {
                     self.phase = ConnPhase::Closed;
                 }
@@ -566,7 +622,184 @@ impl ConnState {
             }
         }
 
-        // Stage 4: Non-bypassable Day-0 Intelligent O(n) WAF (post-canonicalization, pre-ForwardUpstream).
+        // Stage 3b: Client TLS JA4 + HTTP JA4H Profiling.
+        let client_profile = profile_http_client(method, protocol, headers, self.tls_profile.as_ref());
+        let effective_fp = self
+            .meta
+            .client_fingerprint
+            .as_deref()
+            .or(Some(client_profile.ja4h.as_str()));
+        let principal_key = self.meta.principal_key();
+
+        // Stage 3c: Anti-Agent-Swarm Admission (trap paths, JA4/subnet cluster poisoning,
+        //           hard concurrency caps, cost-weighted budget, runaway retry loop breaker).
+        let swarm_enabled = route.swarm.as_ref().map(|s| s.enabled).unwrap_or(false);
+        let mask_errors_under_pressure = route
+            .swarm
+            .as_ref()
+            .map(|s| s.mask_errors_under_pressure)
+            .unwrap_or(false);
+
+        let (swarm_defense_active, tarpit_delay_ms) = match waf.admit_swarm(
+            route,
+            self.meta.peer_ip,
+            effective_fp,
+            &principal_key,
+            method,
+            &target.path,
+            &body,
+        ) {
+            SwarmVerdict::Allow {
+                swarm_defense_active,
+                tarpit_delay_ms,
+                ..
+            } => (swarm_defense_active, tarpit_delay_ms),
+            SwarmVerdict::AbortTrapPath { trap_path } => {
+                let log = build_redacted_log(
+                    Some(route.id.clone()),
+                    method,
+                    host,
+                    &target.path,
+                    &target.query_params,
+                    headers,
+                    self.meta.peer_ip,
+                    444,
+                    "swarm_trap_path_abort",
+                    &cfg.trust,
+                );
+                self.phase = ConnPhase::Closed;
+                return vec![
+                    Action::EmitLog(log),
+                    Action::AbortConnection {
+                        reason: format!("trap_path_hit:{}", trap_path),
+                    },
+                ];
+            }
+            SwarmVerdict::AbortPoisonedCluster { reason } => {
+                let log = build_redacted_log(
+                    Some(route.id.clone()),
+                    method,
+                    host,
+                    &target.path,
+                    &target.query_params,
+                    headers,
+                    self.meta.peer_ip,
+                    444,
+                    reason,
+                    &cfg.trust,
+                );
+                self.phase = ConnPhase::Closed;
+                return vec![
+                    Action::EmitLog(log),
+                    Action::AbortConnection {
+                        reason: reason.to_string(),
+                    },
+                ];
+            }
+            SwarmVerdict::DenyConcurrency { reason } => {
+                let log = build_redacted_log(
+                    Some(route.id.clone()),
+                    method,
+                    host,
+                    &target.path,
+                    &target.query_params,
+                    headers,
+                    self.meta.peer_ip,
+                    429,
+                    reason,
+                    &cfg.trust,
+                );
+                if !allow_keep_alive {
+                    self.phase = ConnPhase::Closed;
+                }
+                return vec![
+                    Action::EmitLog(log),
+                    Action::SendResponse {
+                        status: 429,
+                        headers: vec![
+                            Header::new("Content-Type", "application/json"),
+                            Header::new("Retry-After", "2"),
+                            Header::new("X-Veriprox-Swarm", "concurrency_limit"),
+                        ],
+                        body: br#"{"error":"rate_limited","reason":"concurrency_limit"}"#.to_vec(),
+                        close_after: !allow_keep_alive,
+                    },
+                ];
+            }
+            SwarmVerdict::DenyBudgetExhausted {
+                retry_after_secs, ..
+            } => {
+                let log = build_redacted_log(
+                    Some(route.id.clone()),
+                    method,
+                    host,
+                    &target.path,
+                    &target.query_params,
+                    headers,
+                    self.meta.peer_ip,
+                    429,
+                    "swarm_budget_exhausted",
+                    &cfg.trust,
+                );
+                if !allow_keep_alive {
+                    self.phase = ConnPhase::Closed;
+                }
+                return vec![
+                    Action::EmitLog(log),
+                    Action::SendResponse {
+                        status: 429,
+                        headers: vec![
+                            Header::new("Content-Type", "application/json"),
+                            Header::new("Retry-After", retry_after_secs.to_string()),
+                            Header::new("X-Veriprox-Swarm", "budget_exhausted"),
+                        ],
+                        body: br#"{"error":"rate_limited","reason":"budget_exhausted"}"#.to_vec(),
+                        close_after: !allow_keep_alive,
+                    },
+                ];
+            }
+            SwarmVerdict::DenyRunawayLoop {
+                retry_after_secs, ..
+            } => {
+                let log = build_redacted_log(
+                    Some(route.id.clone()),
+                    method,
+                    host,
+                    &target.path,
+                    &target.query_params,
+                    headers,
+                    self.meta.peer_ip,
+                    429,
+                    "swarm_runaway_loop",
+                    &cfg.trust,
+                );
+                if !allow_keep_alive {
+                    self.phase = ConnPhase::Closed;
+                }
+                return vec![
+                    Action::EmitLog(log),
+                    Action::SendResponse {
+                        status: 429,
+                        headers: vec![
+                            Header::new("Content-Type", "application/json"),
+                            Header::new("Retry-After", retry_after_secs.to_string()),
+                            Header::new("X-Veriprox-Swarm", "runaway_loop"),
+                        ],
+                        body: br#"{"error":"rate_limited","reason":"runaway_loop_detected"}"#
+                            .to_vec(),
+                        close_after: !allow_keep_alive,
+                    },
+                ];
+            }
+        };
+
+        let route_waf_enabled = route
+            .waf
+            .as_ref()
+            .map(|w| w.enabled)
+            .unwrap_or(cfg.waf.enabled);
+
+        // Stage 4: Non-bypassable Day-0 Intelligent O(n) WAF + MCP Tool Policy.
         let waf_decision = waf.evaluate(
             &cfg.waf,
             &cfg.trust,
@@ -575,12 +808,22 @@ impl ConnState {
             &target,
             headers,
             &body,
+            Some(&client_profile),
         );
         let waf_alerted = waf_decision.total_score > 0;
 
         match waf_decision.action {
             WafAction::Block => {
-                waf.record_response_status(self.meta.peer_ip, &route.id, 403, true);
+                if swarm_enabled {
+                    waf.swarm.release_and_record(&route.id, &principal_key, 403, 0);
+                }
+                waf.record_response_status(
+                    route_waf_enabled,
+                    self.meta.peer_ip,
+                    &route.id,
+                    403,
+                    true,
+                );
                 let log = build_redacted_log(
                     Some(route.id.clone()),
                     method,
@@ -596,6 +839,16 @@ impl ConnState {
                 if !allow_keep_alive {
                     self.phase = ConnPhase::Closed;
                 }
+                let body_bytes = if swarm_defense_active && mask_errors_under_pressure {
+                    br#"{"error":"denied"}"#.to_vec()
+                } else {
+                    format!(
+                        "{{\"error\":\"waf_blocked\",\"score\":{},\"signals\":{}}}",
+                        waf_decision.total_score,
+                        waf_decision.signals.len()
+                    )
+                    .into_bytes()
+                };
                 return vec![
                     Action::EmitLog(log),
                     Action::SendResponse {
@@ -604,18 +857,22 @@ impl ConnState {
                             Header::new("Content-Type", "application/json"),
                             Header::new("X-Veriprox-Waf", "block"),
                         ],
-                        body: format!(
-                            "{{\"error\":\"waf_blocked\",\"score\":{},\"signals\":{}}}",
-                            waf_decision.total_score,
-                            waf_decision.signals.len()
-                        )
-                        .into_bytes(),
+                        body: body_bytes,
                         close_after: !allow_keep_alive,
                     },
                 ];
             }
             WafAction::Throttle => {
-                waf.record_response_status(self.meta.peer_ip, &route.id, 429, true);
+                if swarm_enabled {
+                    waf.swarm.release_and_record(&route.id, &principal_key, 429, 0);
+                }
+                waf.record_response_status(
+                    route_waf_enabled,
+                    self.meta.peer_ip,
+                    &route.id,
+                    429,
+                    true,
+                );
                 let log = build_redacted_log(
                     Some(route.id.clone()),
                     method,
@@ -640,17 +897,22 @@ impl ConnState {
                             Header::new("Retry-After", "5"),
                             Header::new("X-Veriprox-Waf", "throttle"),
                         ],
-                        body: format!(
-                            "{{\"error\":\"waf_throttled\",\"score\":{}}}",
-                            waf_decision.total_score
-                        )
-                        .into_bytes(),
+                        body: br#"{"error":"waf_throttled"}"#.to_vec(),
                         close_after: !allow_keep_alive,
                     },
                 ];
             }
             WafAction::Abort => {
-                waf.record_response_status(self.meta.peer_ip, &route.id, 444, true);
+                if swarm_enabled {
+                    waf.swarm.release_and_record(&route.id, &principal_key, 444, 0);
+                }
+                waf.record_response_status(
+                    route_waf_enabled,
+                    self.meta.peer_ip,
+                    &route.id,
+                    444,
+                    true,
+                );
                 let log = build_redacted_log(
                     Some(route.id.clone()),
                     method,
@@ -676,6 +938,10 @@ impl ConnState {
 
         // Handle static redirect routes cleanly.
         if let Some(redir) = &route.redirect {
+            if swarm_enabled {
+                waf.swarm
+                    .release_and_record(&route.id, &principal_key, redir.status, 0);
+            }
             let mut location = redir.target.trim_end_matches('/').to_string();
             if redir.preserve_path_query {
                 location.push_str(&target.path);
@@ -718,6 +984,9 @@ impl ConnState {
         let upstream = match &route.upstream {
             Some(u) => u.clone(),
             None => {
+                if swarm_enabled {
+                    waf.swarm.release_and_record(&route.id, &principal_key, 503, 0);
+                }
                 self.phase = ConnPhase::Closed;
                 return vec![Action::SendResponse {
                     status: 503,
@@ -733,7 +1002,6 @@ impl ConnState {
             .iter()
             .all(|h| !is_identity_or_forwarding_header(&h.lower_name)));
 
-        // Apply upstream Host override / pinned mTLS Host == SNI enforcement.
         let effective_upstream_host = upstream
             .override_host
             .clone()
@@ -745,7 +1013,6 @@ impl ConnState {
         }
         if let Some(orig_hdr) = &upstream.preserve_original_host_header {
             let lower_orig = orig_hdr.to_ascii_lowercase();
-            // Never permit restoring into an identity/forwarding header name.
             if !is_identity_or_forwarding_header(&lower_orig) {
                 forward_headers.retain(|h| h.lower_name != lower_orig);
                 forward_headers.push(Header::new(orig_hdr.clone(), host.to_string()));
@@ -778,7 +1045,12 @@ impl ConnState {
             query_params: target.query_params.clone(),
             safe_req_headers: headers.to_vec(),
             response_headers: route.response_headers.clone(),
+            waf_enabled: route_waf_enabled,
             waf_alerted,
+            swarm_enabled,
+            swarm_defense_active,
+            mask_errors_under_pressure,
+            principal_key,
         };
 
         vec![Action::ForwardUpstream(ForwardRequest {
@@ -791,6 +1063,9 @@ impl ConnState {
             headers: forward_headers,
             body,
             waf_decision,
+            client_profile,
+            swarm_defense_active,
+            tarpit_delay_ms,
             response_headers: route.response_headers.clone(),
         })]
     }
@@ -800,9 +1075,9 @@ impl ConnState {
         incoming_binding: UpstreamBinding,
         status: u16,
         headers: &mut Vec<Header>,
-        body: Vec<u8>,
+        mut body: Vec<u8>,
         cfg: &ProxyConfig,
-        waf: &mut WafEngine,
+        waf: &WafEngine,
     ) -> Vec<Action> {
         let state = std::mem::replace(&mut self.phase, ConnPhase::ReadingHead);
         let ConnPhase::AwaitingUpstream {
@@ -814,25 +1089,62 @@ impl ConnState {
             query_params,
             safe_req_headers,
             response_headers,
+            waf_enabled,
             waf_alerted,
+            swarm_enabled,
+            swarm_defense_active,
+            mask_errors_under_pressure,
+            principal_key,
         } = state
         else {
-            // Reject stray upstream response when not awaiting one (tenant isolation invariant).
             self.phase = ConnPhase::Closed;
             return vec![Action::AbortConnection {
                 reason: "stray_upstream_response_tenant_isolation".to_string(),
             }];
         };
 
-        // Strict tenant/keep-alive pool isolation check: binding MUST match exactly.
         if binding != incoming_binding {
+            if swarm_enabled {
+                waf.swarm
+                    .release_and_record(&binding.route_id, &principal_key, 502, 0);
+            }
             self.phase = ConnPhase::Closed;
             return vec![Action::AbortConnection {
                 reason: "upstream_binding_mismatch_isolation_guard".to_string(),
             }];
         }
 
-        waf.record_response_status(self.meta.peer_ip, &binding.route_id, status, waf_alerted);
+        // Extract optional dynamic cost feedback header `X-Veriprox-Cost` (e.g., GPU tokens) and strip it.
+        let dynamic_cost = headers
+            .iter()
+            .find(|h| h.lower_name == "x-veriprox-cost")
+            .and_then(|h| h.value.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        headers.retain(|h| h.lower_name != "x-veriprox-cost");
+
+        if swarm_enabled {
+            waf.swarm.release_and_record(
+                &binding.route_id,
+                &principal_key,
+                status,
+                dynamic_cost,
+            );
+        }
+
+        waf.record_response_status(
+            waf_enabled,
+            self.meta.peer_ip,
+            &binding.route_id,
+            status,
+            waf_alerted,
+        );
+
+        // OODA-loop starvation: mask verbose upstream 4xx/5xx error details under swarm pressure.
+        if swarm_defense_active && mask_errors_under_pressure && status >= 400 {
+            headers.retain(|h| h.lower_name != "content-type" && h.lower_name != "server");
+            headers.push(Header::new("Content-Type", "application/json"));
+            body = br#"{"error":"denied"}"#.to_vec();
+        }
 
         for (k, v) in response_headers {
             let lower = k.to_ascii_lowercase();
@@ -888,6 +1200,7 @@ mod tests {
             acme: None,
             tunnels: vec![],
             waf: GlobalWafConfig::default(),
+            observability: ObservabilityConfig::default(),
             routes: vec![
                 RouteConfig {
                     id: "owner-app".to_string(),
@@ -900,6 +1213,9 @@ mod tests {
                     require_host_eq_sni: true,
                     scrub_identity_headers: true,
                     waf: None,
+                    swarm: None,
+                    mcp: None,
+                    log_policy: None,
                     upstream: Some(UpstreamConfig {
                         endpoints: vec!["127.0.0.1:9001".to_string()],
                         mtls: None,
@@ -908,6 +1224,7 @@ mod tests {
                         keepalive: true,
                         flush_immediately: false,
                         response_header_timeout_ms: 30_000,
+                        health: None,
                     }),
                     redirect: None,
                     response_headers: BTreeMap::new(),
@@ -923,6 +1240,9 @@ mod tests {
                     require_host_eq_sni: true,
                     scrub_identity_headers: true,
                     waf: None,
+                    swarm: None,
+                    mcp: None,
+                    log_policy: None,
                     upstream: Some(UpstreamConfig {
                         endpoints: vec!["127.0.0.1:9002".to_string()],
                         mtls: None,
@@ -931,6 +1251,7 @@ mod tests {
                         keepalive: true,
                         flush_immediately: false,
                         response_header_timeout_ms: 30_000,
+                        health: None,
                     }),
                     redirect: None,
                     response_headers: BTreeMap::new(),
@@ -942,17 +1263,18 @@ mod tests {
     #[test]
     fn full_sans_io_pipeline_scrubs_and_isolates_upstreams() {
         let cfg = test_config();
-        let mut waf = WafEngine::new(&cfg.waf);
+        let waf = WafEngine::new(&cfg.waf);
         let meta = TransportMeta {
             peer_ip: "127.0.0.1".parse().unwrap(),
             tls_sni: Some("admin.internal.example.com".to_string()),
             via_tunnel: false,
             verified_access: None,
+            client_fingerprint: None,
         };
         let mut conn = ConnState::new(1, meta);
 
         let raw = b"GET /dashboard HTTP/1.1\r\nHost: admin.internal.example.com\r\nX-Authentik-Username: forged\r\nX-Forwarded-For: 10.0.0.1\r\nAuthorization: Bearer topsecret\r\n\r\n";
-        let actions = conn.step(Event::ClientBytes(raw.to_vec()), &cfg, &mut waf);
+        let actions = conn.step(Event::ClientBytes(raw.to_vec()), &cfg, &waf);
         assert_eq!(actions.len(), 1);
         let fwd = match &actions[0] {
             Action::ForwardUpstream(f) => f.clone(),
@@ -963,7 +1285,6 @@ mod tests {
             .iter()
             .all(|h| !is_identity_or_forwarding_header(&h.lower_name)));
 
-        // Mismatched upstream binding must abort connection (keep-alive tenant isolation).
         let bad_binding = UpstreamBinding {
             route_id: "public-api".to_string(),
             pool_key: "public-api::127.0.0.1:9002".to_string(),
@@ -977,7 +1298,7 @@ mod tests {
                 body: b"leaked".to_vec(),
             },
             &cfg,
-            &mut waf,
+            &waf,
         );
         assert!(matches!(bad_actions[0], Action::AbortConnection { .. }));
         assert!(conn.is_closed());
@@ -986,17 +1307,20 @@ mod tests {
     #[test]
     fn waf_blocks_sqli_before_forward_upstream() {
         let cfg = test_config();
-        let mut waf = WafEngine::new(&cfg.waf);
+        let waf = WafEngine::new(&cfg.waf);
         let meta = TransportMeta {
             peer_ip: "198.51.100.5".parse().unwrap(),
             tls_sni: Some("api.example.com".to_string()),
             via_tunnel: false,
             verified_access: None,
+            client_fingerprint: None,
         };
         let mut conn = ConnState::new(2, meta);
         let raw = b"GET /v1/users?id=1%20UNION%20SELECT%20password%20FROM%20users HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
-        let actions = conn.step(Event::ClientBytes(raw.to_vec()), &cfg, &mut waf);
-        assert!(actions.iter().all(|a| !matches!(a, Action::ForwardUpstream(_))));
+        let actions = conn.step(Event::ClientBytes(raw.to_vec()), &cfg, &waf);
+        assert!(actions
+            .iter()
+            .all(|a| !matches!(a, Action::ForwardUpstream(_))));
         assert!(actions
             .iter()
             .any(|a| matches!(a, Action::SendResponse { status: 403, .. })));

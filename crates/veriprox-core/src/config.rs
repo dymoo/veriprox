@@ -46,8 +46,187 @@ pub struct ProxyConfig {
     /// Global Day-0 O(n) WAF defaults and behavioral scorer settings.
     #[serde(default)]
     pub waf: GlobalWafConfig,
+    /// Deep observability, Prometheus scrape policy, Loki push sink, and graceful shutdown settings.
+    #[serde(default)]
+    pub observability: ObservabilityConfig,
     /// Ordered list of host/path routes.
     pub routes: Vec<RouteConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ObservabilityConfig {
+    /// Transport peer CIDRs allowed to scrape the dedicated metrics listener (`listeners.metrics`).
+    #[serde(default = "default_metrics_cidrs")]
+    #[schemars(with = "Vec<String>")]
+    pub metrics_allowed_cidrs: Vec<IpNet>,
+    /// Emit structured JSON access/WAF/swarm logs to stdout (for Alloy/Loki pod tailing).
+    #[serde(default = "default_true")]
+    pub emit_access_logs: bool,
+    /// Optional Loki HTTP push endpoint for standalone VMs (`http://.../loki/api/v1/push`).
+    #[serde(default)]
+    pub loki_push_url: Option<String>,
+    /// Exact paths whose successful 2xx responses are omitted from access logs to reduce noise.
+    #[serde(default = "default_healthcheck_paths")]
+    pub drop_healthcheck_2xx_paths: Vec<String>,
+    /// Graceful shutdown connection drain timeout in seconds.
+    #[serde(default = "default_graceful_shutdown_secs")]
+    pub graceful_shutdown_secs: u64,
+}
+
+fn default_metrics_cidrs() -> Vec<IpNet> {
+    vec![
+        "127.0.0.1/32".parse().expect("valid cidr"),
+        "::1/128".parse().expect("valid cidr"),
+        "10.0.0.0/8".parse().expect("valid cidr"),
+    ]
+}
+
+fn default_healthcheck_paths() -> Vec<String> {
+    vec![
+        "/healthz".to_string(),
+        "/readyz".to_string(),
+        "/health".to_string(),
+        "/api/health".to_string(),
+        "/__mtls_health".to_string(),
+    ]
+}
+
+fn default_graceful_shutdown_secs() -> u64 {
+    15
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            metrics_allowed_cidrs: default_metrics_cidrs(),
+            emit_access_logs: true,
+            loki_push_url: None,
+            drop_healthcheck_2xx_paths: default_healthcheck_paths(),
+            graceful_shutdown_secs: default_graceful_shutdown_secs(),
+        }
+    }
+}
+
+/// Anti-agent-swarm defense policy (per-route concurrency caps, cost budgets, loop breaker,
+/// trap paths, OODA-loop error masking, and adaptive tarpit).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmPolicyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Hard per-route max concurrent in-flight upstream requests.
+    #[serde(default)]
+    pub max_in_flight: Option<u32>,
+    /// Hard per-principal (Access sub / bearer / JA4 / IP) max concurrent in-flight requests.
+    #[serde(default)]
+    pub max_principal_in_flight: Option<u32>,
+    /// Base cost weight per request (default 1; e.g. 50 for LLM inference).
+    #[serde(default = "default_request_cost")]
+    pub request_cost: u32,
+    /// Rolling cost-weighted budget per principal per window.
+    #[serde(default)]
+    pub principal_budget_per_window: Option<u32>,
+    /// Rolling budget & anomaly window duration in seconds (default 60).
+    #[serde(default = "default_swarm_window_secs")]
+    pub window_secs: u64,
+    /// Block stuck agent retry loops sending identical `(method, path, body)` > N times in window.
+    #[serde(default)]
+    pub loop_detect_max_repeats: Option<u32>,
+    /// Trigger automatic Swarm Defense Mode when aggregate route error ratio >= N% (e.g. 50).
+    #[serde(default)]
+    pub global_anomaly_error_ratio_pct: Option<u32>,
+    /// Honeypot trap paths that immediately abort and poison the caller's JA4/subnet cluster.
+    #[serde(default)]
+    pub trap_paths: Vec<String>,
+    /// Mask upstream 4xx/5xx details with uniform minimal JSON under swarm pressure.
+    #[serde(default = "default_true")]
+    pub mask_errors_under_pressure: bool,
+    /// Bounded adaptive tarpit delay (ms, capped at 2000) applied to hot/swarm clusters.
+    #[serde(default)]
+    pub tarpit_delay_ms: Option<u64>,
+}
+
+fn default_request_cost() -> u32 {
+    1
+}
+
+fn default_swarm_window_secs() -> u64 {
+    60
+}
+
+impl Default for SwarmPolicyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_in_flight: None,
+            max_principal_in_flight: None,
+            request_cost: default_request_cost(),
+            principal_budget_per_window: None,
+            window_secs: default_swarm_window_secs(),
+            loop_detect_max_repeats: None,
+            global_anomaly_error_ratio_pct: None,
+            trap_paths: Vec::new(),
+            mask_errors_under_pressure: true,
+            tarpit_delay_ms: None,
+        }
+    }
+}
+
+/// Layer-7 MCP / JSON-RPC & LLM prompt guardrail policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpPolicyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Allowed JSON-RPC 2.0 methods (e.g. `["initialize", "tools/list", "tools/call"]`).
+    #[serde(default)]
+    pub allowed_jsonrpc_methods: Vec<String>,
+    /// Allowed MCP tool names (`params.name`). Empty = any non-denied tool.
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    /// Explicitly denied MCP tool names (always override `allowed_tools`).
+    #[serde(default)]
+    pub denied_tools: Vec<String>,
+    /// Maximum prompt/request body bytes allowed on LLM/MCP endpoints.
+    #[serde(default)]
+    pub max_prompt_bytes: Option<usize>,
+}
+
+/// Active health check & sticky session configuration for multi-endpoint upstreams.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamHealthConfig {
+    /// Active health check URI path (e.g., `"/healthz"`).
+    #[serde(default)]
+    pub health_uri: Option<String>,
+    /// Active probe interval in seconds (default 15).
+    #[serde(default = "default_health_interval_secs")]
+    pub health_interval_secs: u64,
+    /// Passive outlier ejection duration in seconds after upstream error (default 30).
+    #[serde(default = "default_fail_duration_secs")]
+    pub fail_duration_secs: u64,
+    /// Optional sticky session cookie name for multi-node stateful upstreams.
+    #[serde(default)]
+    pub sticky_cookie: Option<String>,
+}
+
+fn default_health_interval_secs() -> u64 {
+    15
+}
+
+fn default_fail_duration_secs() -> u64 {
+    30
+}
+
+/// Per-route structured logging policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LogPolicyConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub drop_healthcheck_2xx: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -459,6 +638,15 @@ pub struct RouteConfig {
     /// Optional per-route WAF & positive-schema policy.
     #[serde(default)]
     pub waf: Option<RouteWafConfig>,
+    /// Optional per-route anti-agent-swarm defense policy.
+    #[serde(default)]
+    pub swarm: Option<SwarmPolicyConfig>,
+    /// Optional per-route MCP / JSON-RPC / LLM layer-7 policy.
+    #[serde(default)]
+    pub mcp: Option<McpPolicyConfig>,
+    /// Optional per-route structured logging policy.
+    #[serde(default)]
+    pub log_policy: Option<LogPolicyConfig>,
     /// Upstream backend pool (mutually exclusive with `redirect`).
     #[serde(default)]
     pub upstream: Option<UpstreamConfig>,
@@ -493,6 +681,9 @@ pub struct UpstreamConfig {
     /// Response header timeout in milliseconds.
     #[serde(default = "default_upstream_timeout_ms")]
     pub response_header_timeout_ms: u64,
+    /// Optional active health check, passive outlier ejection, and sticky cookie settings.
+    #[serde(default)]
+    pub health: Option<UpstreamHealthConfig>,
 }
 
 fn default_upstream_timeout_ms() -> u64 {
@@ -912,6 +1103,7 @@ mod tests {
             acme: None,
             tunnels: vec![],
             waf: GlobalWafConfig::default(),
+            observability: ObservabilityConfig::default(),
             routes: vec![RouteConfig {
                 id: "app".to_string(),
                 hosts: vec!["app.example.com".to_string()],
@@ -923,6 +1115,9 @@ mod tests {
                 require_host_eq_sni: true,
                 scrub_identity_headers: true,
                 waf: None,
+                swarm: None,
+                mcp: None,
+                log_policy: None,
                 upstream: Some(UpstreamConfig {
                     endpoints: vec!["127.0.0.1:9000".to_string()],
                     mtls: None,
@@ -931,6 +1126,7 @@ mod tests {
                     keepalive: true,
                     flush_immediately: false,
                     response_header_timeout_ms: 30_000,
+                    health: None,
                 }),
                 redirect: None,
                 response_headers: BTreeMap::new(),

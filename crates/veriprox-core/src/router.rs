@@ -221,6 +221,7 @@ mod tests {
             acme: None,
             tunnels: vec![],
             waf: GlobalWafConfig::default(),
+            observability: ObservabilityConfig::default(),
             routes: vec![RouteConfig {
                 id: "hooks".to_string(),
                 hosts: vec!["hooks.example.com".to_string()],
@@ -232,6 +233,9 @@ mod tests {
                 require_host_eq_sni: true,
                 scrub_identity_headers: true,
                 waf: None,
+                swarm: None,
+                mcp: None,
+                log_policy: None,
                 upstream: Some(UpstreamConfig {
                     endpoints: vec!["127.0.0.1:8644".to_string()],
                     mtls: None,
@@ -240,6 +244,7 @@ mod tests {
                     keepalive: true,
                     flush_immediately: true,
                     response_header_timeout_ms: 30_000,
+                    health: None,
                 }),
                 redirect: None,
                 response_headers: BTreeMap::new(),

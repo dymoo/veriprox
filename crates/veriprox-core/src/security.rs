@@ -29,6 +29,20 @@ pub struct TransportMeta {
     pub via_tunnel: bool,
     /// Cryptographically verified Cloudflare Access JWT claims, if validated fail-closed.
     pub verified_access: Option<VerifiedAccessIdentity>,
+    /// Optional TLS/HTTP/QUIC client fingerprint (JA4 / JA4H) for cross-IP swarm clustering.
+    pub client_fingerprint: Option<String>,
+}
+
+impl TransportMeta {
+    pub fn principal_key(&self) -> String {
+        if let Some(acc) = &self.verified_access {
+            return format!("access:{}", acc.subject);
+        }
+        if let Some(fp) = &self.client_fingerprint {
+            return format!("fp:{}", fp);
+        }
+        format!("ip:{}", self.peer_ip)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,6 +332,9 @@ mod tests {
             require_host_eq_sni: true,
             scrub_identity_headers: true,
             waf: None,
+            swarm: None,
+            mcp: None,
+            log_policy: None,
             upstream: Some(UpstreamConfig {
                 endpoints: vec!["127.0.0.1:9000".to_string()],
                 mtls: None,
@@ -326,6 +343,7 @@ mod tests {
                 keepalive: true,
                 flush_immediately: false,
                 response_header_timeout_ms: 30_000,
+                health: None,
             }),
             redirect: None,
             response_headers: BTreeMap::new(),
@@ -341,6 +359,7 @@ mod tests {
             tls_sni: Some("internal.example.com".to_string()),
             via_tunnel: false,
             verified_access: None,
+            client_fingerprint: None,
         };
         assert!(matches!(
             evaluate_security_gate(&route, &trust, &untrusted, "internal.example.com"),
@@ -357,6 +376,7 @@ mod tests {
             tls_sni: Some("other.example.com".to_string()),
             via_tunnel: false,
             verified_access: None,
+            client_fingerprint: None,
         };
         assert!(matches!(
             evaluate_security_gate(&route, &trust, &meta, "internal.example.com"),
