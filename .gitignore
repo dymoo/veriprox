@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+
+# Lean 4 / Lake build artifacts
+proofs/.lake/
+proofs/build/
+
+# Local test / benchmark scratch artifacts
+*.log
+*.pid
+bench/results/*.tmp
