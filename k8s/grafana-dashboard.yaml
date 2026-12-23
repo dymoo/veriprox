@@ -1,0 +1,90 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-veriprox-dashboard
+  namespace: veriprox-system
+  labels:
+    grafana_dashboard: "1"
+  annotations:
+    grafana_folder: Infrastructure
+data:
+  veriprox-overview.json: |
+    {
+      "uid": "veriprox-overview",
+      "title": "Veriprox Edge, WAF & Swarm Defense",
+      "schemaVersion": 41,
+      "version": 1,
+      "refresh": "15s",
+      "time": { "from": "now-6h", "to": "now" },
+      "tags": ["veriprox", "ingress", "waf", "security"],
+      "panels": [
+        {
+          "id": 1,
+          "title": "Request Rate by Route & Protocol",
+          "type": "timeseries",
+          "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+          "targets": [
+            { "expr": "sum by (route, protocol) (rate(veriprox_http_requests_total[1m]))", "legendFormat": "{{route}} ({{protocol}})" }
+          ]
+        },
+        {
+          "id": 2,
+          "title": "p50 / p99 Request Latency (s)",
+          "type": "timeseries",
+          "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+          "targets": [
+            { "expr": "histogram_quantile(0.50, sum by (le, route) (rate(veriprox_http_request_duration_seconds_bucket[5m])))", "legendFormat": "p50 {{route}}" },
+            { "expr": "histogram_quantile(0.99, sum by (le, route) (rate(veriprox_http_request_duration_seconds_bucket[5m])))", "legendFormat": "p99 {{route}}" }
+          ]
+        },
+        {
+          "id": 3,
+          "title": "Client Profiling Breakdown (JA4 / JA4H)",
+          "type": "bargauge",
+          "gridPos": { "x": 0, "y": 8, "w": 8, "h": 7 },
+          "targets": [
+            { "expr": "sum by (class) (increase(veriprox_client_profiles_total[1h]))", "legendFormat": "{{class}}" }
+          ]
+        },
+        {
+          "id": 4,
+          "title": "WAF & Anti-Swarm Actions",
+          "type": "timeseries",
+          "gridPos": { "x": 8, "y": 8, "w": 8, "h": 7 },
+          "targets": [
+            { "expr": "sum by (action) (rate(veriprox_waf_decisions_total{action!=\"allow\"}[5m]))", "legendFormat": "waf:{{action}}" },
+            { "expr": "sum by (event) (rate(veriprox_swarm_events_total[5m]))", "legendFormat": "swarm:{{event}}" }
+          ]
+        },
+        {
+          "id": 5,
+          "title": "Swarm Pressure % & In-Flight Concurrency",
+          "type": "timeseries",
+          "gridPos": { "x": 16, "y": 8, "w": 8, "h": 7 },
+          "targets": [
+            { "expr": "veriprox_swarm_pressure_percent", "legendFormat": "pressure% {{route}}" },
+            { "expr": "veriprox_swarm_in_flight_requests", "legendFormat": "inflight {{route}}" }
+          ]
+        },
+        {
+          "id": 6,
+          "title": "TLS & Pinned mTLS Cert Days Remaining",
+          "type": "stat",
+          "gridPos": { "x": 0, "y": 15, "w": 12, "h": 6 },
+          "targets": [
+            { "expr": "(veriprox_tls_server_cert_not_after_seconds - time()) / 86400", "legendFormat": "server:{{domain}}" },
+            { "expr": "(veriprox_upstream_mtls_cert_not_after_seconds - time()) / 86400", "legendFormat": "mtls:{{route}}:{{kind}}" }
+          ]
+        },
+        {
+          "id": 7,
+          "title": "Process RSS Memory & Active Connections",
+          "type": "timeseries",
+          "gridPos": { "x": 12, "y": 15, "w": 12, "h": 6 },
+          "targets": [
+            { "expr": "veriprox_process_resident_memory_bytes / 1048576", "legendFormat": "RSS MiB" },
+            { "expr": "veriprox_active_connections", "legendFormat": "Active Conns" }
+          ]
+        }
+      ]
+    }

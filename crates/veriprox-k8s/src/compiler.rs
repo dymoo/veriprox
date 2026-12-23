@@ -307,6 +307,9 @@ fn build_route_from_policy(
         require_host_eq_sni,
         scrub_identity_headers: true,
         waf,
+        swarm: policy.and_then(|p| p.spec.swarm.clone()),
+        mcp: policy.and_then(|p| p.spec.mcp.clone()),
+        log_policy: policy.and_then(|p| p.spec.log_policy.clone()),
         upstream: Some(UpstreamConfig {
             endpoints,
             mtls: policy.and_then(|p| p.spec.upstream_mtls.clone()),
@@ -316,6 +319,7 @@ fn build_route_from_policy(
             keepalive: true,
             flush_immediately: false,
             response_header_timeout_ms: 30_000,
+            health: policy.and_then(|p| p.spec.upstream_health.clone()),
         }),
         redirect: None,
         response_headers,
@@ -345,6 +349,7 @@ mod tests {
             acme: None,
             tunnels: vec![],
             waf: GlobalWafConfig::default(),
+            observability: veriprox_core::ObservabilityConfig::default(),
             routes: vec![],
         }
     }
@@ -418,6 +423,10 @@ mod tests {
                 preserve_original_host_header: None,
                 response_headers: BTreeMap::new(),
                 waf_policy_ref: Some("strict-json".to_string()),
+                swarm: None,
+                mcp: None,
+                upstream_health: None,
+                log_policy: None,
             },
         );
         edge_policy.metadata.namespace = Some("apps".to_string());

@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use kube::{CustomResource, CustomResourceExt};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use veriprox_core::config::{PositiveSchemaConfig, SecurityGate, UpstreamMtlsConfig, WafAction};
+use veriprox_core::config::{
+    LogPolicyConfig, McpPolicyConfig, PositiveSchemaConfig, SecurityGate, SwarmPolicyConfig,
+    UpstreamHealthConfig, UpstreamMtlsConfig, WafAction,
+};
 
 /// Kubernetes-structural-schema-friendly gate configuration for `EdgePolicy`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -84,6 +87,18 @@ pub struct EdgePolicySpec {
     /// Optional reference to a `WafPolicy` in the same namespace.
     #[serde(default)]
     pub waf_policy_ref: Option<String>,
+    /// Optional per-route anti-agent-swarm protection policy.
+    #[serde(default)]
+    pub swarm: Option<SwarmPolicyConfig>,
+    /// Optional per-route MCP / JSON-RPC / LLM layer-7 policy.
+    #[serde(default)]
+    pub mcp: Option<McpPolicyConfig>,
+    /// Optional active upstream health checks & sticky session cookie.
+    #[serde(default)]
+    pub upstream_health: Option<UpstreamHealthConfig>,
+    /// Optional per-route structured logging policy.
+    #[serde(default)]
+    pub log_policy: Option<LogPolicyConfig>,
 }
 
 /// Strictly typed Kubernetes CRD (`veriprox.io/v1alpha1`, kind `WafPolicy`) configuring

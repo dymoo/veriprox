@@ -16,7 +16,7 @@ spec:
         app.kubernetes.io/name: veriprox
       annotations:
         prometheus.io/scrape: "true"
-        prometheus.io/port: "2019"
+        prometheus.io/port: "2020"
         prometheus.io/path: "/metrics"
     spec:
       serviceAccountName: veriprox-controller
@@ -47,6 +47,9 @@ spec:
               protocol: UDP
             - name: admin
               containerPort: 2019
+              protocol: TCP
+            - name: metrics
+              containerPort: 2020
               protocol: TCP
           securityContext:
             allowPrivilegeEscalation: false

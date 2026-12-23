@@ -1,0 +1,141 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: veriprox-alerts
+  namespace: veriprox-system
+  labels:
+    app.kubernetes.io/name: veriprox
+    release: kube-prometheus
+spec:
+  groups:
+    - name: veriprox.availability
+      rules:
+        - alert: VeriproxDown
+          expr: up{job=~".*veriprox.*"} == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "veriprox instance {{ $labels.instance }} is unreachable"
+            description: "Prometheus cannot scrape veriprox metrics on {{ $labels.instance }} for >2m."
+
+        - alert: VeriproxHigh5xxRate
+          expr: >
+            (sum by (route) (rate(veriprox_http_requests_total{status_class="5xx"}[5m]))
+             / clamp_min(sum by (route) (rate(veriprox_http_requests_total[5m])), 0.001)) > 0.05
+            and sum by (route) (rate(veriprox_http_requests_total[5m])) > 0.5
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "High 5xx error rate on route {{ $labels.route }}"
+            description: "More than 5% of requests on route {{ $labels.route }} returned 5xx over the last 5m."
+
+        - alert: VeriproxUpstreamUnhealthy
+          expr: veriprox_upstream_healthy == 0
+          for: 3m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Upstream {{ $labels.endpoint }} for route {{ $labels.route }} is unhealthy"
+            description: "Active health probing marked {{ $labels.endpoint }} unhealthy for >3m."
+
+        - alert: VeriproxConfigReloadFailed
+          expr: increase(veriprox_config_reloads_rejected_total[15m]) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "veriprox rejected an invalid config reload (auto rolled back)"
+            description: "An atomic reload via Admin API or K8s reconciliation failed strict validation; last-known-good config remains active."
+
+    - name: veriprox.tls-and-mtls
+      rules:
+        - alert: VeriproxServerCertExpiringSoon
+          expr: >
+            ((veriprox_tls_server_cert_not_after_seconds - time()) / 86400 < 21)
+            and ((veriprox_tls_server_cert_not_after_seconds - time()) / 86400 >= 7)
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "Server TLS cert {{ $labels.domain }} expires in {{ printf \"%.1f\" $value }} days"
+            description: "Inspect ACME DNS-01 renewal for {{ $labels.domain }}."
+
+        - alert: VeriproxServerCertExpiryCritical
+          expr: (veriprox_tls_server_cert_not_after_seconds - time()) / 86400 < 7
+          for: 15m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Server TLS cert {{ $labels.domain }} expires in under 7 days"
+            description: "Renew server certificate immediately."
+
+        - alert: VeriproxMtlsProbeFailed
+          expr: veriprox_upstream_mtls_probe_success == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Pinned-mTLS origin for route {{ $labels.route }} failed handshake"
+            description: "veriprox cannot complete exact-SAN pinned mTLS to {{ $labels.route }}."
+
+        - alert: VeriproxMtlsCertExpiringSoon
+          expr: >
+            ((veriprox_upstream_mtls_cert_not_after_seconds - time()) / 86400 < 50)
+            and ((veriprox_upstream_mtls_cert_not_after_seconds - time()) / 86400 >= 14)
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Pinned-mTLS {{ $labels.kind }} cert for {{ $labels.route }} expires in {{ printf \"%.1f\" $value }} days"
+            description: "Begin overlap PKI rotation for {{ $labels.route }}."
+
+        - alert: VeriproxMtlsCertExpiryCritical
+          expr: (veriprox_upstream_mtls_cert_not_after_seconds - time()) / 86400 < 14
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Pinned-mTLS {{ $labels.kind }} cert for {{ $labels.route }} expires in under 14 days"
+            description: "Rotate pinned-mTLS PKI immediately; do not disable exact-SAN verification."
+
+    - name: veriprox.tunnel
+      rules:
+        - alert: VeriproxTunnelDisconnected
+          expr: veriprox_tunnel_ha_connections < 1
+          for: 3m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Native Cloudflare Tunnel {{ $labels.tunnel }} has zero HA edge connections"
+            description: "Outbound QUIC/H2 tunnel {{ $labels.tunnel }} has no active edge registrations."
+
+    - name: veriprox.waf-and-swarm
+      rules:
+        - alert: VeriproxSwarmPressureHigh
+          expr: veriprox_swarm_pressure_percent >= 50
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Swarm Defense Mode active on route {{ $labels.route }} ({{ $value }}% anomaly ratio)"
+            description: "Aggregate 4xx anomaly rate exceeded 50% on {{ $labels.route }}; error masking, tightened budgets, and adaptive tarpit are engaged."
+
+        - alert: VeriproxSwarmTrapHit
+          expr: increase(veriprox_swarm_events_total{event="swarm_trap_path_abort"}[5m]) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Honeypot trap path triggered on route {{ $labels.route }}"
+            description: "An attacker/swarm touched a trap path on {{ $labels.route }}; caller JA4 and subnet cluster were poisoned."
+
+        - alert: VeriproxWafBlockSpike
+          expr: sum by (route) (rate(veriprox_waf_decisions_total{action=~"block|abort"}[5m])) > 5
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Elevated WAF block/abort rate on route {{ $labels.route }}"
+            description: "Day-0 O(n) WAF is blocking >5 req/s on {{ $labels.route }}. Inspect GET /waf/traces and Loki logs."

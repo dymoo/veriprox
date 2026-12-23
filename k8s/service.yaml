@@ -23,3 +23,20 @@ spec:
       port: 443
       targetPort: http3
       protocol: UDP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: veriprox-metrics
+  namespace: veriprox-system
+  labels:
+    app.kubernetes.io/name: veriprox
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: veriprox
+  ports:
+    - name: metrics
+      port: 2020
+      targetPort: metrics
+      protocol: TCP
