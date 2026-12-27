@@ -1,46 +1,39 @@
-# Veriprox Benchmarks (Blood `v0.0.25` vs. Caddy `v2.11.9`)
+# HTTP/1.1 benchmark
 
-Reproducible local benchmarks measuring the idiomatic **Blood `v0.0.25`** `veriprox` binary (both **WAF-off** and **WAF-on**, with client profiling and lock-free `pkg/metrics` Prometheus telemetry enabled) against **`caddy v2.11.9`**, using our pure-Blood `veriprox-bench` persistent keep-alive origin and concurrent load generator (with streaming `sketch.Kll` latency quantiles).
+The release candidate, archived Rust executable and Caddy were measured against the same local Blood origin and load generator on 2026-12-27. The [individual runs](benchmark-rc1.json) include elapsed time, requests, errors, throughput, estimated percentiles and RSS.
 
-## Test Environment
+| Proxy | Median req/s | Range across three runs | p50 µs | p95 µs | p99 µs | RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Blood 0.3.0-rc.1, WAF on | 37,191 | 35,748–37,649 | 666 | 2,112 | 3,581 | 52.38 |
+| Rust da97573, WAF on | 35,109 | 34,414–42,795 | 714 | 1,969 | 3,501 | 12.83 |
+| Blood 0.3.0-rc.1, WAF off | 39,828 | 38,216–40,616 | 645 | 1,930 | 2,696 | 50.82 |
+| Rust da97573, WAF off | 46,509 | 45,954–61,499 | 562 | 1,483 | 2,547 | 10.94 |
+| Caddy 2.11.9 | 18,566 | 13,863–20,920 | 881 | 5,577 | 12,322 | 67.04 |
 
-- **Host**: Linux 6.1 (Debian amd64), 32 vCPUs, 27 GiB RAM
-- **Toolchain**: `blood 0.0.25` (LLVM `-O3` via `clang 21.1.8`, checked integer arithmetic enabled even in release builds)
-- **Baseline Proxy**: `caddy v2.11.9` (`admin off`, `auto_https off`, `reverse_proxy 127.0.0.1:19001`)
-- **Origin & Load Generator**: Pure-Blood `veriprox-bench` (`packages/veriprox_bench/main.blood`), persistent HTTP/1.1 keep-alive origin returning `200 OK` `"ok"`
-- **Parameters**: 32 concurrent persistent client connections, 5 seconds per run, loopback transport
+All 15 timed runs reported zero errors. Each column shows the median of the three per-run summaries. The WAF-on throughput ranges overlap. The Rust build used considerably less memory and achieved higher throughput with filtering disabled. Treat the variation as material. A short shared-host run cannot establish a general performance ranking.
 
-### Reproducing
+## Reproduce
+
+Use a Linux x86-64 machine, the Blood 0.0.25 toolchain and Nix. Install Caddy to include its row. For the historical comparison, build the archived release from commit `da97573` separately. Pass its executable path to `--rust`. Omit that flag to run with just the available current proxies.
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"
-# Set BLOOD_CC=/path/to/clang if Clang 16+ is outside /usr/bin
-CONCURRENCY=32 DURATION=5 ./benches/run_benchmarks.sh
+./benches/run_benchmarks.sh --rust /path/to/archived/veriprox > comparison.json
 ```
 
----
+The wrapper builds the development toolchain's optimized binaries. To compare the generic portable release directly, use the following command after building the benchmark executable.
 
-## Results (HTTP/1.1 Keep-Alive, c=32, 5s)
+```sh
+python3 benches/compare.py \
+  --blood target/release/veriprox-linux-x86_64.bin \
+  --bench target/veriprox-bench \
+  --rust /path/to/archived/veriprox \
+  --concurrency 32 --duration 5 --repeats 3 > comparison.json
+```
 
-| Proxy | Throughput (req/s) | Total Requests | p50 (µs) | p95 (µs) | p99 (µs) | RSS Memory | Errors |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **Blood `veriprox` (WAF-on, lock-free workers)** | **157,760.2** | **789,153** | **169** | 354 | 683 | **12.36 MiB** | 0 |
-| **Blood `veriprox` (WAF-off, lock-free workers)** | **155,000.5** | **775,390** | **169** | **348** | **664** | **10.41 MiB** | 0 |
-| Blood `veriprox` (WAF-off, *before* removing global `RuntimeState` mutex) | 25,239.4 | 126,250 | 1,104 | 3,011 | 4,379 | 10.35 MiB | 0 |
-| Blood `veriprox` (WAF-on, *before* removing global `RuntimeState` mutex) | 23,007.6 | 115,087 | 1,178 | 3,271 | 5,149 | 17.80 MiB | 0 |
-| `caddy v2.11.9` (same Blood origin & loadgen) | 25,763.4 | 128,877 | 759 | 3,409 | 5,310 | 69.40 MiB | 0 |
+## Method and limits
 
----
-
-## Key Engineering Findings
-
-1. **Removing the Single Global `RuntimeState` Mutex Delivered a 6.8× Throughput Jump**:
-   - In the initial Blood build, each worker locked `Shared<Mutex<RuntimeState>>` 3 times per request, serializing all 32 concurrent connections to **23.0k–25.2k req/s**.
-   - Snapshotting a worker-local `CompiledRouter` and `WafState` on connection accept (with per-connection linear `StickyUpstreamConn` keep-alive sockets and reusable `std.bytes.Bytes` buffers) jumped throughput **6.8× to 157.8k req/s** and cut p99 latency **7.5×** (`5,149 µs` → `683 µs`) with **0 errors** across 789k requests.
-2. **Effectively Zero Benign-Path WAF Overhead**:
-   - With our `@budget(max_heap_allocs: 0)` zero-allocation `waf_prefilter_is_clean` fast path, **WAF-on (`157,760 req/s`, `169 µs` p50)** performed identically to **WAF-off (`155,001 req/s`, `169 µs` p50)** within normal run-to-run variance, adding only ~2 MiB RSS for per-worker `WafState` / `SwarmShield` tables.
-3. **Dramatically Lower Memory Footprint vs. Go / Caddy**:
-   - Blood's zero-GC, zero-RC 24-byte `str`/`buf<T>` layout kept `veriprox` at **10.41–12.36 MiB RSS** under 32-way saturation — **5.6–6.7× less RAM** than Caddy's **69.40 MiB RSS**.
-4. **Honest Comparison Notes**:
-   - **Why Caddy scored 25.8k req/s here vs. 74.5k req/s in the earlier Rust spike (`da97573`)**: Caddy's reverse proxy middleware stack + Go `net/http` interacted with our minimal single-response-per-read Blood keep-alive origin differently than the earlier `hyper`/Tokio async origin (which used `TCP_NODELAY` + buffered pipelining). Both Blood `veriprox` and Caddy were benchmarked back-to-back against the exact same `veriprox-bench` origin and loadgen here.
-   - **Scope vs. Rust spike (`da97573`)**: The earlier zero-`unsafe` Rust spike benchmarked HTTP/1.1 (`81.7k req/s`), HTTP/2 over `rustls` (`57.8k req/s`), and HTTP/3 over `quinn` (`49.3k req/s`). This pure-Blood zero-FFI build benchmarks HTTP/1.1 directly; HTTP/2 TLS (`pkg/tls`) and HTTP/3 (`pkg/http/h3` over `libngtcp2`+OpenSSL 3.5+) are excluded from the default zero-FFI benchmark due to Blood's unaudited TLS warning and native `libngtcp2` dev-header requirements.
+* Debian 12 Linux VM, 32 shared vCPUs. All three processes ran on the same machine. The test randomized proxy order with a fixed seed for each round and used fresh proxy processes, loopback-only listeners and one persistent origin.
+* Each run used 32 HTTP/1.1 keep-alive clients for five seconds, one outstanding GET per client, a two-byte `ok` body and a preflight exchange. Access logs were disabled. The proxy cases used equivalent public routes and a single persistent origin. Swarm defense was off. Caddy used a plain reverse proxy.
+* The load generator waits for a complete successful response with the expected bytes. A KLL sketch estimates latency in each run. RSS is a post-run sample from `/proc`. There was no CPU isolation or load-generator correction for coordinated omission.
+* The 157k req/s figure from `df35ed1` used a different server and a client that stopped timing at the end of the headers. It is historical and unsuitable for a release capacity decision.
+* There are separate correctness tests for HTTPS, multiplexing, SSE, WebSockets and large downloads. Capacity planning also needs realistic TLS termination, origin latency, long-lived connections, body distributions and resident-memory measurements under load.

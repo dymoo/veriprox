@@ -15,8 +15,14 @@ export BLOOD_CPU=generic
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}
 out=${VERIPROX_OUT:-"$root/target/release"}
 name=veriprox-linux-x86_64
-stage="$out/$name"
-mkdir -p "$stage/licenses"
+temp=$(mktemp -d "$VERIPROX_BUILD_DIR/stage.XXXXXX")
+trap 'rm -rf -- "$temp"' EXIT
+stage="$temp/$name"
+git diff --quiet HEAD -- packages vendor/blood workspace.blood package.lock tools examples k8s docs README.md || {
+    echo "Commit release inputs before building the distribution" >&2
+    exit 1
+}
+mkdir -p "$stage/licenses" "$stage/examples" "$out"
 for lib in ssl crypto curl ngtcp2 ngtcp2_crypto_ossl; do
     test -s "$VERIPROX_NATIVE_PREFIX/lib/lib$lib.a"
 done
@@ -45,17 +51,20 @@ readelf -l "$stage/veriprox" | grep 'Requesting program interpreter: /lib64/ld-l
 "$stage/veriprox" --validate --config examples/standalone.json
 "$stage/veriprox" --schema > "$stage/config.schema.json"
 "$stage/veriprox" --k8s-crds | cmp - k8s/crds.yaml
-cp examples/standalone.json "$stage/"
+git archive HEAD README.md docs k8s examples/local.json examples/standalone.json | tar -xf - -C "$stage"
+cp "$stage/examples/standalone.json" "$stage/"
 cp "$VERIPROX_NATIVE_PREFIX"/licenses/*.txt "$stage/licenses/"
 cp vendor/blood/LICENSE "$stage/licenses/blood.txt"
 toolchain=$(dirname "$(readlink -f "$(command -v blood)")")
 cp "$toolchain/THIRD-PARTY-NOTICES.md" "$stage/licenses/"
 cp "$toolchain/UNICODE-LICENSE.txt" "$stage/licenses/"
 git rev-parse HEAD > "$stage/REVISION"
+# Archive only the files staged by this invocation.
 (
-    cd "$out"
+    cd "$temp"
     tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" -cf - "$name" | gzip -n -9 > "$name.tar.gz"
     cp "$name/veriprox" "$name.bin"
     sha256sum "$name.tar.gz" "$name.bin" > SHA256SUMS
     sha256sum --check SHA256SUMS
 )
+cp -R "$temp"/. "$out"/

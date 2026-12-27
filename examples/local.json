@@ -1,0 +1,24 @@
+{
+  "version": "v1",
+  "listeners": {
+    "http": "127.0.0.1:21880",
+    "https": {
+      "listen": "127.0.0.1:21443",
+      "enable_http3": true,
+      "self_signed_dev": true
+    },
+    "admin": "127.0.0.1:22019",
+    "metrics": "127.0.0.1:22020"
+  },
+  "limits": { "max_connections": 16 },
+  "routes": [
+    {
+      "id": "demo",
+      "hosts": ["localhost", "127.0.0.1"],
+      "methods": ["GET", "HEAD"],
+      "gate": { "type": "owner_only" },
+      "require_host_eq_sni": true,
+      "upstream": { "endpoints": ["127.0.0.1:29001"] }
+    }
+  ]
+}

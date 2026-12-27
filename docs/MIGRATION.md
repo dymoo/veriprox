@@ -1,32 +1,31 @@
-# Migration Guide: Consolidating a Multi-Layer Homelab / k3s Ingress Stack
+# Migration from the Rust spike
 
-This guide maps a typical multi-layer self-hosted / k3s ingress stack — consisting of an external reverse-proxy VM running a Jinja-templated `Caddyfile`, a separate `cloudflared` daemon/sidecar over loopback HTTPS, MetalLB L2 static IPs per app, and per-pod mTLS receiver sidecars — onto a single unified **Blood** `veriprox` ingress controller.
+The reference Rust tree is `da97573`. The first Blood implementation was `df35ed1`. This release restores the main wire and operational contracts and keeps a separate trust boundary for host I/O.
 
-*(All examples below use generic RFC 2606 / RFC 5737 placeholders.)*
+| Rust surface | Blood release | Evidence or remaining boundary |
+| --- | --- | --- |
+| HTTP/1.1, fixed and chunked messages, persistent origins | Live | Tests include split chunk framing, the next keep-alive request, HEAD and large responses. |
+| TLS, H2 and H3 | Live | OpenSSL, Blood HTTP/2 and HTTP/3, ngtcp2. Tests force protocol selection, SNI mismatch, session reuse, concurrent streams, upload, download and file rotation. |
+| WebSocket and SSE | Live | HTTP/1.1 upgrade and duplex echo, event delivery before the next origin write. |
+| Origin routing and mTLS | Live | DNS or IP endpoints, cookie affinity, health checks, passive ejection, exact origin SAN, client key and CA. |
+| Client and swarm policy | Live | The 64 shards preserve a shared route budget. Gate and WAF rules, typed queries, traces, MCP method and tool rules and bounded throttle delays have targeted tests. |
+| Admin and metrics | Live | Atomic full loads, typed and nested merge patches, rollback, explain, readiness, process metrics, Prometheus, OpenMetrics and redacted Loki batches. |
+| Kubernetes | Live HTTPS list reconciliation | Explicit class `veriprox`, Service ports, ready EndpointSlices and three CRDs. The suite uses a local HTTPS API. Gateway API routes and a general Kubernetes load balancer are outside the controller. |
+| Cloudflare Access | Live | Verifies signatures, issuer, audience and time using HTTPS JWKS. Offline integration uses temporary RS256 and ES256 keys. |
+| Cloudflare Tunnel | Official connector integration | The Rust executable did not start its experimental QUIC RPC client. Veriprox emits validated connector ingress and observes local HA metrics. A running official connector is required. No production compatibility claim is made for the laboratory RPC codec. |
+| DNS-01 | External issuer | The Rust ACME surface described a plan. Veriprox prints the plan and consumes rotated PEM files. The issuer remains responsible for DNS updates, issuance and renewal. |
+| Verification | Blood-only | The previous mathematical model is available in history. The active tests check a finite model, executable refinement and selected concurrent histories. |
 
-## 1. Component-by-Component Replacement Map
+## Config migration
 
-| Legacy Layer | Pain Points | `veriprox` (Blood) Replacement | Status |
-|---|---|---|---|
-| **External reverse-proxy VM + ~1,350-line `Caddyfile.j2`** | Jinja template drift; reloads silently retaining stale upstreams | Single Blood binary (`veriprox`) with `@derive(std.Json)` canonical config, `--validate`, and `@derive(http.Api)` atomic reload (`POST /load`, `PATCH /config`) with automatic rollback | **Replaced** |
-| **Separate `cloudflared` daemon + loopback HTTPS hop (`noTLSVerify: true`) + per-app tunnel sidecars** | 3-file sync across Terraform + Ansible + reverse proxy; extra loopback hop | `veriprox_tunnel` HA 4-connection pool + `TunnelRoute` CRD + `pkg/jwt` fail-closed `Cf-Access-Jwt-Assertion` verifier dispatching straight into the linear `ForwardPermit` pipeline | **Protocol + MockEdge + Ed25519/HMAC JWT verified** *(see edge-interop caveat below)* |
-| **MetalLB L2 IP-per-app allocation (`192.0.2.200-250`)** | Static IP catalog sprawl per k3s service; manual IP updates | `veriprox_k8s` watches `EdgePolicy`/`WafPolicy`/`TunnelRoute` + `EndpointSlice` over `http.Client` and routes directly to ready pod IPs | **Replaced** |
-| **Per-pod Caddy `mtls-receiver` + `curl` readiness sidecars** | Extra 2 containers per pod; rolling restarts on cert rotation | In-cluster `veriprox` removes cross-VLAN hops for k3s pods; external pinned mTLS remains gated on upstream client-cert support in Blood's `pkg/tls` (or an audited TLS sidecar/FFI) | **Replaced for in-cluster k3s; external mTLS awaits audited TLS** |
-| **Handwritten snippets (`owner_peer_gate`, `internal_peer_gate`, `tunnel_only`, identity-header stripping)** | Easy to miss an import or accidentally expose internal hosts publicly | Compiler-sealed `linear struct ForwardPermit` + `trie.IpTable` CIDR gates + `never_public_hosts` validation guardrail + mandatory identity-header scrubbing + bounded `pkg/verify` checks | **Replaced & formally verified** |
-| **Custom JSON log-filter blocks** | Easy to miss new sensitive headers/query params across vhosts | Compiler-sealed `linear struct RedactedAuditLog` + `std.Redacted<str>` secrets + shrinking property tests | **Replaced & compiler-enforced** |
-| **No edge WAF / anti-agent-swarm protection** | SQLi, XSS, SSRF, JSON bombs, credential stuffing, and runaway AI agent swarms hit origins | Day-0 `O(n)` zero-ReDoS WAF (`@budget(max_heap_allocs: 0)` prefilter) + `sketch.{CountMin,HyperLogLog,Bloom}` + `ratelimit` GCRA budgets + `jsonrpc` Layer-7 MCP tool policy | **Added Day-0** |
-| **Scattered metrics / log collectors** | Unbounded label cardinality or noisy 2xx healthcheck spam | Dedicated peer-CIDR-gated `:2020/metrics` (`pkg/metrics` Prometheus `0.0.4` & OpenMetrics `1.0.0`) + Loki-native JSON logs with native 2xx healthcheck suppression | **Built-in** |
+Start with `--validate`, examine `--schema`, then test each route through `--explain METHOD HOST PATH`. Both an ordered header list and the earlier string map are accepted for `response_headers`. A nested `upstream.mtls` or one complete legacy flat pin set selects TLS. Mixed or partial sets are rejected. A single `upstream.health` block replaces the legacy `health_check_path` when setting additional probe options.
 
-## 2. What Stays Outside `veriprox` (Managed by Terraform / Infra)
+The admin API must bind loopback. Internal CIDRs and allowed metrics peers default to loopback. Explicitly enumerate intended peers. An HTTP/1.1 origin cannot carry native gRPC or terminate WebRTC media. Keep the appropriate existing transport for those applications.
 
-1. **Cloudflare DNS records, Tunnel creation, and Access Applications/Policies** remain Terraform-managed; Terraform exports tunnel secrets and Access `aud` tags into Kubernetes Secrets / CRDs.
-2. **Hardware Router & Hypervisor Firewalls** (VLAN zone isolation, default-drop forward chains, WireGuard VPN termination, BMC egress guards) remain outside the proxy as defense-in-depth.
-3. **Production Internet TLS Termination (Until Blood Crypto Audit)**: Because Blood `v0.0.25` explicitly marks `std.crypto`, `pkg/tls`, and `pkg/jwt` as **early pre-alpha and unaudited**, terminate public internet TLS in front of Blood with an audited terminator (Cloudflare edge, Caddy, nginx, or HAProxy) or link an audited native TLS/crypto library before production cutover.
-4. **Live Cloudflare Edge `tunnelrpc.capnp` Cutover**: `veriprox_tunnel` verifies the HA 4-conn state machine, binary framing, `MockEdge`, and Access JWT verification end-to-end; live production Cloudflare edge registration still requires exact `tunnelrpc.capnp` method IDs over QUIC datagrams.
+## Rollout
 
-## 3. Recommended Operating Model: Terraform + GitOps
-
-- **Cloud Control Plane (Terraform)**: Manage Cloudflare DNS, Tunnel creation, and Access apps.
-- **Ingress Data Plane (Kubernetes CRDs or Canonical JSON)**:
-  - In **k3s/Kubernetes**: Deploy `k8s/` (Kustomize), generate/apply CRDs with `veriprox --k8s-crds`, and manage `EdgePolicy`, `WafPolicy`, and `TunnelRoute` via GitOps.
-  - In **Standalone VM mode**: Generate `veriprox.json` via Terraform `jsonencode(...)` (zero Jinja), gate CI with `veriprox --validate` and `veriprox --schema`, and push atomic updates to `POST /load` or `PATCH /config` on `127.0.0.1:2019`.
+1. Run the release check locally and preserve the current ingress and last known good configuration. Start with unprivileged loopback ports and a read-only route. Keep the admin listener disabled when it is unnecessary.
+2. Exercise the primary and alias hosts, base-path redirects, blocked siblings, range reads, upgrades and event streams. Confirm that the intended peer is visible. Never infer owner or internal access from forwarded headers.
+3. Test each pinned origin with the intended SNI, client identity and origin CA. Verify failure isolation, certificate rotation, scrape labels and redaction. Retain the upstream identity provider on routes requiring browser sessions or forwarded identity.
+4. Confirm real connector and cluster behavior in the target environment. Soak long-lived connections, measure memory and tail latency, and verify that a drain completes before the supervisor timeout.
+5. Promote one route at a time through the infrastructure owner's normal deployment process. Keep DNS, tunnel policy, prior ingress and rollback under separate control until the observed route meets its acceptance criteria.

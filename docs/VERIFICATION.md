@@ -8,4 +8,10 @@ Run `blood test` with Blood 0.0.25. The production core has no host capabilities
 * Differential tests compare normalized paths against a split-and-replace implementation over a finite input grammar, and WAF dispatch against a small independent classification table. Seeds and shrinking make failures reproducible. Property tests also sample framing, redaction and count estimates.
 * The heap allocation budget applies to the named classifier test. No allocation bound is claimed for the entire request.
 
+## Live contracts
+
+Run `tools/native tools/verify` for the complete repository gate. In addition to the Blood suite it checks the built CLI, schema, CRDs, Kustomize output and the official connector validator. The Python suite starts the compiled executable and ephemeral local services. It covers HTTP/1.1, H2 and H3 with simultaneous streams, split transfers, HEAD, SSE, WebSocket echo, TLS rotation with rollback, mTLS, Access JWKS, Prometheus and Loki, connection caps, reloads, SIGTERM and Kubernetes recovery.
+
+To check a packaged binary independently, set `VERIPROX` to its path and run `tools/native python3 tests/contracts.py` followed by `tools/native python3 tests/live.py`. This uses the pinned HTTP/3-capable curl. No homelab credentials or production traffic are needed.
+
 These tests depend on the Blood compiler, runtime and libraries. They give no unbounded mathematical proof or verification of the network stack. The previous Lean files remain in git history at `df35ed1`.

@@ -1,119 +1,96 @@
 # Veriprox
 
-Veriprox is a reverse proxy written in [Blood](https://github.com/anomalyco/blood) v0.0.25. It separates request policy from network I/O, exposes a JSON admin API and checks finite models with Blood's `pkg/verify`.
+[![Verify](https://github.com/dymoo/veriprox/actions/workflows/verify.yml/badge.svg)](https://github.com/dymoo/veriprox/actions/workflows/verify.yml)
 
-The Rust spike is archived at `da97573`. The former Lean model is available at `df35ed1`. Active checks run in Blood. They cover bounded models and selected histories and inputs. They do not prove the whole proxy correct.
+Veriprox is a Linux reverse proxy written in [Blood 0.0.25](https://github.com/anomalyco/blood). It accepts HTTP/1.1, HTTP/2 over TLS and HTTP/3 over QUIC. A single request policy handles routing, peer and Access gates, header scrubbing, WAF decisions, MCP tool rules and shared request budgets.
 
----
+**Release candidate.** Start on loopback. Keep the existing ingress available until you have exercised real routes, certificate renewal, failure recovery and rollback. Blood is pre-alpha. The finite models and replay tests have [specific limits](docs/VERIFICATION.md).
 
-## Why Blood (Not a Direct Rust Port): Useful Parts of Blood Leveraged Here
+## Run locally
 
-Rewriting `veriprox` from scratch in Blood unlocked architectural guarantees that were either manual discipline or impossible in our earlier Rust spike:
+The [Linux x86-64 release](https://github.com/dymoo/veriprox/releases) includes a generic executable for glibc 2.36 or newer. Install the system CA bundle. The executable links OpenSSL, ngtcp2 and libcurl into the binary. Rebuild or upgrade when these libraries need patches.
 
-| Blood Feature | How `veriprox` Exploits It | Concrete Engineering Win |
-|---|---|---|
-| **Compile-time Capability Boundaries (`caps: []`, `needs { ... }`, `provide { ... }`, `Grant`)** | `packages/veriprox_core/package.blood` declares `caps: []` | The compiler **statically proves** the parser, canonicalizer, router, gates, WAF, swarm shield, profiler, and redactor cannot perform disk I/O, network I/O, clock reads, env lookups, stdio, or FFI. |
-| **Sealed `linear struct` Capability Tokens** | `ForwardPermit`, `PipelineRejection`, `RedactedAuditLog`, `StickyUpstreamConn` | Blood seals construction & destructuring of `linear struct`s to their home namespace (`veriprox.core`). Upstream forwarders **cannot** bypass security gates/WAF/scrubbing, **cannot** leak swarm concurrency slots or keep-alive `Fd`s, and `AuditSink` **cannot** log unredacted headers/queries. |
-| **Native Formal Verification (`pkg/verify`)** | `packages/veriprox_core/verify_tests.blood` | Checks include exhaustive BFS safety (`Spec.explore`), **executable refinement against real `step_conn` (`Spec.refine_out`)**, Tarjan SCC temporal liveness (`Spec.liveness`), **fail-first mutation gate (`verify.assert_all_break` catching 4/4 planted security bugs)**, shrinking `std.Tape` property tests (`verify.property`), and `@derive(verify.Statechart)` Mermaid output. |
-| **Effect-Driven Zero-Socket Testing** | `Upstream`, `AuditSink`, `AccessJwks`, `TunnelTransport`, `http.Client`, `std.sys.MemFs`, `std.sys.Clock.Fixed`, `std.sys.Stdio.Capture`, `http.Call.Loopback` | Entire Admin API, K8s API reconciler, CF Tunnel HA connector, WAF, Swarm Shield, CLI, and proxy contract suite execute deterministically in milliseconds with **zero sockets and zero disk I/O**. |
-| **Compile-Time `@derive` Codegen** | `@derive(http.Api)`, `@derive(std.Json)`, `@derive(cli.Command)` | One `service AdminApi` declaration generates the HTTP router, JSON codecs, `http.Status` error mapping, typed `AdminApi.Http.Client`, and loopback test harness. |
-| **First-Party Pure (`caps: []`) Infrastructure Packages** | `pkg/trie`, `pkg/sketch`, `pkg/ratelimit`, `pkg/metrics`, `pkg/jsonrpc`, `pkg/jwt`, `pkg/yaml` | Replaced linear CIDR scans with `trie.IpTable` + `trie.RadixMap`, hand-rolled sketches with `sketch.{CountMin,HyperLogLog,Bloom,Kll}`, custom rate limiters with 128-bit rational `ratelimit.KeyedLimiter`, custom Prom text builders with lock-free 32-stripe `metrics.Registry`, and custom JSON-RPC scanners with zero-alloc `jsonrpc.parse_request_view`. |
-| **Type-Level Secret & HashDoS Safety** | `std.Redacted<str>`, `std.SecureMap<K, V>`, `std.hash.blake3` | Tunnel secrets, ACME tokens, and K8s SA tokens cannot accidentally format into errors/logs; untrusted HTTP/swarm keys use keyed SipHash-1-3 or BLAKE3 pre-hashing. |
-| **Always-On Checked Arithmetic & `@budget(max_heap_allocs: 0)`** | Checked math in release builds + zero-alloc WAF prefilter test | Zero silent `Content-Length` / budget integer wraparounds; `@budget(max_heap_allocs: 0)` statically/dynamically enforces zero heap allocations on benign WAF prefilter & header-classifier hot paths. |
-| **Structured Concurrency (`scope`, `fork`, `Channel<std.os.Fd>`)** | Bounded worker pool + Admin API + Metrics exporter in one `scope` | Transfers linear sockets safely across worker tasks, caps concurrent workers strictly, and guarantees clean `Fd` drainage on shutdown. |
-
----
-
-## Workspace Layout
-
-```text
-veriprox/
-├── workspace.blood                  # Blood v0.0.25 workspace & capability grants
-├── package.lock                     # Pinned checksums for 14 pure first-party .Blood deps
-├── AGENTS.md                        # Repo agent guide (routes to .agents/skills/blood/SKILL.md)
-├── .agents/skills/blood/            # Installed Blood v0.0.25 agent skill (+ .claude symlink)
-├── packages/
-│   ├── veriprox_core/               # caps: [] — zero-I/O, zero-FFI verified core
-│   │   ├── config.blood             # @derive(std.Json) config, std.Redacted secrets, validator, JSON Schema
-│   │   ├── framing.blood            # Strict HTTP/1.1 parser (CL+TE smuggling rejection, chunked decoder)
-│   │   ├── canonical.blood          # Single-pass O(n) anti-evasion canonicalizer (no .., %25, %2f, \, %00)
-│   │   ├── router.blood             # trie.IpTable (CIDR) + trie.RadixMap (prefixes/deny_paths) + explain
-│   │   ├── security.blood           # Peer/tunnel/JWT gates, Host==SNI, header scrubber, linear RedactedAuditLog
-│   │   ├── fingerprint.blood        # Raw TLS ClientHello JA4 parser + HTTP JA4H + spoofed-UA classifier
-│   │   ├── waf.blood                # Day-0 O(n) WAF: zero-alloc prefilter, 3-context SQLi, XSS, CMDi/SSRF, JSON schema
-│   │   ├── swarm.blood              # sketch.{CountMin,HyperLogLog,Bloom} + ratelimit GCRA + jsonrpc MCP guard
-│   │   ├── pipeline.blood           # Sealed linear ForwardPermit & PipelineRejection + Sans-IO ConnState
-│   │   ├── core_tests.blood         # Unit, security contract, & @budget(max_heap_allocs: 0) tests
-│   │   └── verify_tests.blood       # pkg/verify BFS model check, refine_out, liveness, 4-mutant breaks, PBT
-│   ├── veriprox_tunnel/             # Native CF Tunnel tunnelrpc frames, HA pool, MockEdge, pkg/jwt Access verifier
-│   ├── veriprox_k8s/                # EdgePolicy/WafPolicy/TunnelRoute CRDs, pkg/yaml emitter, http.Client watcher
-│   ├── veriprox_server/             # Binary (veriprox.server.main): proxy, @derive(http.Api) Admin, :2020/metrics
-│   └── veriprox_bench/              # Pure-Blood keep-alive origin & concurrent KLL-quantile load generator
-├── k8s/                             # Hardened Kustomize pack, CRDs, ServiceMonitor, PrometheusRule, Grafana
-├── examples/standalone.json         # Sanitized canonical JSON config (RFC 2606 / RFC 5737)
-├── benches/run_benchmarks.sh        # Reproducible local benchmark vs Caddy v2.11.9
-└── docs/                            # ARCHITECTURE.md, BENCHMARKS.md, MIGRATION.md
-```
-
----
-
-## Verification
-
-| Verification Layer | Command | Result |
-|---|---|---|
-| **Blood Unit, `@budget(max_heap_allocs: 0)`, Zero-Socket E2E & `pkg/verify` Formal Suite** | `blood test` | See [verification scope](docs/VERIFICATION.md). (0 failed, 0 refused): includes `Spec.explore` (`Proof.Proved`), `Spec.refine_out` against real `step_conn`, `Spec.liveness`, `verify.assert_all_break` (4/4 planted security bugs caught), shrinking `std.Tape` property tests, `@derive(http.Api)` Admin loopback, `http.Client.Stub` K8s reconciler, and `TunnelTransport.MockEdge` + Ed25519 JWT tests. |
-| **Blood Type, Ownership, Capability (`caps: []`) & Lint Checks** | `blood check && blood lint` | **`ok: check`**, **0 lint errors**. |
-
----
-
-## Benchmarks (HTTP/1.1, 32 Concurrent Connections, 5s, Loopback)
-
-Measured on Linux 6.1 (Debian amd64, 32 vCPUs) using pure-Blood `veriprox-bench` (persistent keep-alive origin + 32 concurrent workers + streaming `sketch.Kll` quantiles):
-
-| Proxy | Throughput (req/s) | p50 (µs) | p95 (µs) | p99 (µs) | RSS Memory | Errors |
-|---|---:|---:|---:|---:|---:|---:|
-| **Blood `veriprox` (WAF-on, lock-free workers)** | **157,760.2** | **169** | 354 | 683 | **12.36 MiB** | 0 |
-| **Blood `veriprox` (WAF-off, lock-free workers)** | **155,000.5** | **169** | **348** | **664** | **10.41 MiB** | 0 |
-| Blood `veriprox` (WAF-off, *before* removing global mutex) | 25,239.4 | 1,104 | 3,011 | 4,379 | 10.35 MiB | 0 |
-| `caddy v2.11.9` (same Blood origin & loadgen) | 25,763.4 | 759 | 3,409 | 5,310 | 69.40 MiB | 0 |
-
-- **6.1× faster than `caddy v2.11.9`** on this benchmark, with **7.8× lower p99 latency** (`0.68 ms` vs `5.31 ms`) and **5.6–6.7× lower RSS memory** (`10.4–12.4 MiB` vs `69.4 MiB`).
-- **~0% benign WAF overhead** thanks to the `@budget(max_heap_allocs: 0)` zero-allocation fast prefilter.
-- See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full methodology, caveats, and comparison with the prior Rust `da97573` spike.
-
----
-
-## Quick Start
+For a source build, install Blood 0.0.25 and Nix. The wrapper pins Clang and the native dependencies. Use a Linux x86-64-v3 build host.
 
 ```sh
-# 1. Install Blood v0.0.25 (requires Clang 16+; set BLOOD_CC if outside /usr/bin)
 export PATH="$HOME/.blood/bin:$PATH"
-
-# 2. Run all tests (unit, @budget, pkg/verify model check/refinement/mutation, zero-socket E2E)
-blood test
-
-# 3. Check, lint, and build release binaries
-blood check && blood lint
-blood build veriprox.server.main -o ./veriprox
-blood build veriprox.bench.main -o ./veriprox-bench
-
-# 4. Agent-ready CLI workflows
-./veriprox --config examples/standalone.json --validate
-./veriprox --config examples/standalone.json --explain-host console.internal.example.com --explain-path /dash --explain-peer 192.0.2.5
-./veriprox --schema
-./veriprox --k8s-crds
-
-# 5. Run live proxy + :2019 Admin API + :2020/metrics Prometheus exporter
-./veriprox --config examples/standalone.json --serve
-
+blood pkg fetch
+tools/native blood build veriprox.server.main -o ./veriprox
+./veriprox --version
+./veriprox --config examples/local.json --validate
+./veriprox --config examples/local.json --explain GET localhost /health
 ```
 
----
+Run a disposable local origin and start Veriprox. The origin serves only the example directory.
 
-## Trusted Computing Base & Honest Gaps
+```sh
+python3 -m http.server 29001 --directory examples --bind 127.0.0.1 &
+origin=$!
+trap 'kill "$origin"' EXIT
+./veriprox --config examples/local.json --serve
+```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/MIGRATION.md](docs/MIGRATION.md) for the complete breakdown:
-1. **Blood pre-alpha maturity & unaudited crypto/TLS**: Do not rely on `pkg/tls` / `pkg/jwt` / `std.crypto` for production internet TLS termination until independently audited; front with an audited TLS terminator or audited native crypto library.
-2. **HTTP/3 (QUIC) & mTLS**: Blood provides `pkg/http/h3` + `pkg/quic` (pure Blood RFC 9114/QPACK over `libngtcp2` + OpenSSL 3.5+ FFI). To keep `veriprox` 100% pure Blood with **zero C FFI** and portable out-of-the-box builds, the default workspace implements HTTP/1.1 + `Alt-Svc` advertisement; upstream client-cert mTLS is also not yet supported in Blood's `pkg/tls` (`pkg/tls/README.md`).
-3. **Socket peer IP in `std.sys.Net`**: `std.sys.Net` does not yet expose `peer_addr(fd)` directly (it currently lives under `std.os.peer_addr` requiring `std.os.Libc`); production non-loopback peer-IP gating needs that stdlib addition or a narrow `PeerResolver` layer over `std.os.peer_addr`.
-4. **Cloudflare edge wire interop**: `veriprox_tunnel` implements deterministic binary framing, HA 4-conn pooling, `MockEdge`, and real `pkg/jwt` Ed25519/HMAC Access JWT verification; production Cloudflare edge cutover still requires compiled `tunnelrpc.capnp` RPC tables + QUIC datagrams.
+From another terminal, check the proxy, admin API and metrics.
+
+```sh
+curl -fsS http://localhost:21880/local.json
+curl -fsS http://127.0.0.1:22019/health
+curl -fsS http://127.0.0.1:22020/metrics
+curl -fsSk --http2 https://localhost:21443/local.json
+```
+
+The local example creates a temporary self-signed identity. The `-k` flag is only for this disposable loopback test. Real listeners require mounted certificate and key files and clients must verify the server. See [operations](docs/OPERATIONS.md) for issuer integration and live rotation.
+
+## Operate through JSON
+
+Use `--schema` to export the config contract. `--validate` runs semantic checks without opening sockets or fetching keys. `--serve` additionally checks local TLS material, required files and binds. Diagnostics use JSON for validation errors and a nonzero process status on failure.
+
+| Local endpoint | Operation |
+| --- | --- |
+| `GET /health`, `/healthz`, `/readyz` | Inspect version, route count and generation. Readiness waits for the first successful Kubernetes snapshot. |
+| `GET /config` | Read the current configuration. It can include internal names and file locations. |
+| `POST /load` | Validate and atomically replace the policy. A rejected candidate leaves the previous generation serving. |
+| `PATCH /config` | Apply JSON Merge Patch or the typed shortcut fields. Arrays replace the old array. |
+| `GET /explain`, `POST /explain` | Simulate a route and gate decision. Simulated identity inputs grant no live access. |
+| `GET /waf/traces`, `/swarm/status` | Inspect bounded traces, pressure, active slots and guard counters. |
+| `GET /metrics` | Export Prometheus or OpenMetrics from the real peer's allowed CIDR. |
+
+```sh
+admin=http://127.0.0.1:22019
+curl -fsS "$admin/config" > previous.json
+curl -fsS -X PATCH --json '{"waf":{"block_threshold":75}}' "$admin/config"
+curl -fsS --json '{"host":"localhost","target":"/local.json"}' "$admin/explain"
+curl -fsS --json @previous.json "$admin/load"
+```
+
+Keep the unauthenticated admin listener on a trusted loopback interface, or set it to `null`. Never publish it through another proxy or a Kubernetes Service. The separate metrics listener serves only metrics and health paths. Listener changes, connection limits, the Loki destination and ACME plan require a restart.
+
+## Features and boundaries
+
+| Area | Available in the server |
+| --- | --- |
+| HTTP | Bounded request parsing, content-length and chunk framing, keep-alive, HEAD, streaming responses, SSE and HTTP/1.1 WebSocket upgrades. Multiplexed H2/H3 have independent reply queues. |
+| Policy | Exact paths, prefix boundaries, deny paths, host and SNI matching, peer CIDRs, Access assertions, identity stripping and optional private origin credentials. |
+| Origins | HTTP/1.1 over TCP or pinned mTLS, DNS and IP endpoints, round-robin or sticky-cookie selection, active checks, passive ejection, host overrides and connection reuse. |
+| Automated clients | TLS ClientHello and header-order profiles, bounded scoring, typed query fields, per-route and principal concurrency, costs, retry limits, traps and MCP method and tool restrictions. Profiles are heuristic. |
+| Observability | Structured JSON stderr, optional batched Loki delivery, request histograms, gate and WAF decisions, pressure, active slots, process RSS and file descriptors, origin health and certificate expiry. |
+| Deployment | Graceful drain, HTTPS Kubernetes reconciliation, generated CRDs, scoped RBAC and [official cloudflared ingress generation](docs/OPERATIONS.md). |
+
+The origin hop speaks HTTP/1.1. Native gRPC forwarding, WebRTC media, an ACME issuer and an embedded production Cloudflare connector are outside this release. Use a managed certificate issuer and the official tunnel connector. The [Rust comparison](docs/MIGRATION.md) distinguishes implemented server behavior from the historical prototypes.
+
+## Verify and measure
+
+```sh
+tools/native tools/verify
+./benches/run_benchmarks.sh
+```
+
+The verification command needs Python 3 with PyYAML, jsonschema and cryptography, plus OpenSSL, kubectl and cloudflared. Its network tests use temporary local origins, keys and an HTTPS Kubernetes fixture. The build wrapper supplies an HTTP/3-capable curl. Fetch dependencies once before offline work.
+
+* [Architecture and trust boundaries](docs/ARCHITECTURE.md)
+* [Verification scope](docs/VERIFICATION.md)
+* [Operations and deployment](docs/OPERATIONS.md)
+* [Migration and feature coverage](docs/MIGRATION.md)
+* [Benchmark methods and results](docs/BENCHMARKS.md)
+
+The Rust spike is preserved at `da97573` and the retired Lean model at `df35ed1`.
