@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Run a build or test with matching Linux development headers and libraries.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+compiler=true
+if [[ -n ${BLOOD_CC:-} ]]; then compiler=false; fi
+spec="$root/tools/native.nix"
+digest=$(sha256sum "$spec" | cut -d" " -f1)
+cache="$root/.blood/native-$compiler-$digest"
+if [[ ! -f "$cache" ]]; then
+    mkdir -p "$root/.blood"
+    nix-build "$spec" --arg compiler "$compiler" --out-link "$cache" >/dev/null
+fi
+[[ $(readlink -f "$cache") == /nix/store/*-veriprox-build-env ]]
+# shellcheck disable=SC1090
+source "$cache"
+export PATH="$HOME/.blood/bin:$PATH"
+exec "$@"

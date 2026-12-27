@@ -7,6 +7,7 @@ Workspace {
         "packages/veriprox_core"
         "packages/veriprox_tunnel"
         "packages/veriprox_k8s"
+        "packages/veriprox_io"
         "packages/veriprox_server"
         "packages/veriprox_bench"
     ]

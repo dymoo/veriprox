@@ -1,0 +1,15 @@
+/// Linux transport only. The policy core has no dependency on this package.
+Package {
+    name: "veriprox_io"
+    src: "."
+    caps: [.Clock, .Fs, .Net]
+    test_caps: [.Clock, .Fs, .Net, .Scheduler]
+    ffi: Ffi {
+        symbols: ["vp_*"]
+        linux: Link {
+            c_sources: ["transport.c"]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
+            libs: ["ssl", "crypto", "curl"]
+        }
+    }
+}

@@ -1,0 +1,233 @@
+namespace veriprox.io
+
+@repr(transparent)
+priv struct ContextPtr { priv raw: u64 }
+
+@repr(transparent)
+priv struct SessionPtr { priv raw: u64 }
+
+pub shareable extern service Native {
+    priv fn dev_identity(mut cert: [u8], mut key: [u8], mut clen: u32, mut klen: u32) -> i32 = "vp_dev_identity"
+    priv fn init() -> i32 = "vp_init"
+    priv fn drain(ms: u64) = "vp_drain"
+    priv fn nonblock(fd: i32) -> i32 = "vp_nonblock"
+    priv fn wait(first: i32, a: Option<SessionPtr>, second: i32, b: Option<SessionPtr>, ms: u64) -> i32 = "vp_wait"
+    priv fn read(fd: i32, ssl: Option<SessionPtr>, mut dest: [u8], ms: u64) -> i32 = "vp_read"
+    priv fn write(fd: i32, ssl: Option<SessionPtr>, src: [u8], ms: u64) -> i32 = "vp_write"
+    priv fn context(cert: [u8], key: [u8], ca: [u8], server: i32) -> Option<ContextPtr> = "vp_context"
+    priv fn context_free(ctx: ContextPtr) = "vp_context_free"
+    priv fn handshake(ctx: ContextPtr, fd: i32, expected: [u8], mut hello: [u8], ms: u64) -> Option<SessionPtr> = "vp_handshake"
+    priv fn h2(ssl: SessionPtr) -> i32 = "vp_h2"
+    priv fn sni(ssl: SessionPtr, mut dest: [u8]) -> i32 = "vp_sni"
+    priv fn tls_free(ssl: Option<SessionPtr>) = "vp_tls_free"
+    priv fn cert_end(pem: [u8]) -> i64 = "vp_cert_end"
+    priv fn peer_end(ssl: SessionPtr) -> i64 = "vp_peer_end"
+    priv fn peer(fd: i32, mut dest: [u8]) -> i32 = "vp_peer"
+}
+
+pub fn peer_ip(fd: std.os.Fd) -> Option<str> needs { Native } {
+    let out = std.bytes.Bytes.new()
+    out.resize(64, 0)
+    let n = Native.peer(fd.borrow().raw_fd(), mut out.slice_mut(0, 64))
+    if n <= 0 || n > 64 { return .None }
+    out.truncate(n.to_u64())
+    (try out.to_str()).ok()
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Bind
+    Resolve
+    Connect
+    Setup
+    Read
+    Write
+    Timeout
+    Tls
+    Closed
+}
+
+pub fn init() needs { Native } fails { Error } {
+    if Native.init() != 1 { fail .Setup }
+}
+
+pub fn begin_drain(ms: u64) needs { Native } { Native.drain(ms) }
+
+/// Park slow readers in the Blood poller, so an idle socket lends its
+/// scheduler slot to a runnable request. TLS may already hold plaintext.
+priv fn wait_ready(a: i32, tls_a: Option<SessionPtr>, b: i32, tls_b: Option<SessionPtr>, ms: u64)
+    -> i32 needs { Native, std.sys.Poll, std.sys.Clock }
+{
+    let ready = Native.wait(a, tls_a, b, tls_b, 0)
+    if ready != 0 || ms == 0 { return ready }
+    let p = std.sys.Poll.open() catch { _ => return -1 }
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    std.sys.Poll.register(mut p, a, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { _ => return -1 }
+    if b >= 0 {
+        std.sys.Poll.register(mut p, b, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable)) catch { _ => return -1 }
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+    let start = std.sys.Clock.now()
+    loop {
+        let elapsed = (std.sys.Clock.now() - start) / 1000000
+        if elapsed >= ms { return 0 }
+        let wait_ns = std.num.min(ms - elapsed, 200) * 1000000
+        let _ = std.sys.Poll.wait(mut p, mut events, .Some(wait_ns)) catch { _ => return -1 }
+        let fresh = Native.wait(a, tls_a, b, tls_b, 0)
+        if fresh != 0 { return fresh }
+    }
+}
+
+pub fn wait_listener(fd: std.os.Fd, ms: u64) -> bool needs { Native, std.sys.Poll, std.sys.Clock } {
+    wait_ready(fd.borrow().raw_fd(), .None, -1, .None, ms) == 1
+}
+
+pub linear struct TlsContext {
+    priv ptr: ContextPtr
+    pub expiry: i64
+}
+
+pub fn TlsContext.server(cert: [u8], key: [u8]) -> TlsContext needs { Native } fails { Error } {
+    let ptr = Native.context(cert, key, [], 1) ?? fail .Tls
+    TlsContext { ptr, expiry: Native.cert_end(cert) }
+}
+
+pub fn TlsContext.origin(cert: [u8], key: [u8], ca: [u8]) -> TlsContext needs { Native } fails { Error } {
+    if ca.len() == 0 { fail .Tls }
+    let ptr = Native.context(cert, key, ca, 0) ?? fail .Tls
+    TlsContext { ptr, expiry: Native.cert_end(cert) }
+}
+
+pub fn TlsContext.close(move ctx: TlsContext) needs { Native } {
+    let TlsContext { ptr, .. } = ctx
+    Native.context_free(ptr)
+}
+
+/// Each socket has exactly one owner. OpenSSL borrows the descriptor until
+/// close; setting the session consumes no extra descriptor.
+pub linear struct Stream {
+    priv fd: std.os.Fd
+    priv session: Option<SessionPtr>
+}
+
+pub fn Stream.take(move fd: std.os.Fd) -> Stream needs { Native, std.sys.Net } fails { Error } {
+    if Native.nonblock(fd.borrow().raw_fd()) != 1 {
+        std.sys.Net.close_quiet(move fd)
+        fail .Setup
+    }
+    Stream { fd, session: .None }
+}
+
+pub fn Stream.peer(s: Stream) -> Option<str> needs { Native } { peer_ip(s.fd) }
+
+pub fn Stream.close(move s: Stream) needs { Native, std.sys.Net } {
+    let Stream { fd, session } = s
+    Native.tls_free(session)
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Stream.handshake(mut s: Stream, ctx: TlsContext, expected: str, mut hello: [u8], ms: u64)
+    needs { Native } fails { Error }
+{
+    if s.session.is_some() { fail .Setup }
+    let result = Native.handshake(ctx.ptr, s.fd.borrow().raw_fd(), expected, mut hello, ms)
+    s.session = .Some(result ?? fail .Tls)
+}
+
+pub fn Stream.secure(s: Stream) -> bool { s.session.is_some() }
+pub fn Stream.h2(s: Stream) -> bool needs { Native } {
+    if s.session is .Some(ptr) { return Native.h2(ptr) == 1 }
+    false
+}
+pub fn Stream.peer_expiry(s: Stream) -> i64 needs { Native } {
+    if s.session is .Some(ptr) { return Native.peer_end(ptr) }
+    -1
+}
+pub fn Stream.sni(s: Stream) -> Option<str> needs { Native } {
+    let .Some(ptr) = s.session else { return .None }
+    let buf = std.bytes.Bytes.new()
+    buf.resize(256, 0)
+    let n = Native.sni(ptr, mut buf.slice_mut(0, 256))
+    if n <= 0 { return .None }
+    buf.truncate(n.to_u64())
+    (try buf.to_str()).ok()
+}
+
+pub fn Stream.wait(s: Stream, ms: u64) -> i32 needs { Native, std.sys.Poll, std.sys.Clock } {
+    wait_ready(s.fd.borrow().raw_fd(), s.session, -1, .None, ms)
+}
+
+pub fn wait_both(a: Stream, b: Stream, ms: u64) -> i32 needs { Native, std.sys.Poll, std.sys.Clock } {
+    wait_ready(a.fd.borrow().raw_fd(), a.session, b.fd.borrow().raw_fd(), b.session, ms)
+}
+
+pub fn Stream.read(s: Stream, mut buf: std.bytes.Bytes, ms: u64) -> u64 needs { Native, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let start = buf.len()
+    buf.resize(start + 16384, 0)
+    let n = Native.read(s.fd.borrow().raw_fd(), s.session, mut buf.slice_mut(start, start + 16384), 0)
+    if n == -2 && ms > 0 {
+        let ready = s.wait(ms)
+        if ready < 0 { n = -1 }
+        if ready > 0 {
+            n = Native.read(s.fd.borrow().raw_fd(), s.session, mut buf.slice_mut(start, start + 16384), ms)
+        }
+    }
+    if n <= 0 {
+        buf.truncate(start)
+        if n == -2 { fail .Timeout }
+        if n < 0 { fail .Read }
+        return 0
+    }
+    buf.truncate(start + n.to_u64())
+    n.to_u64()
+}
+
+pub fn Stream.write(s: Stream, data: [u8], ms: u64) needs { Native } fails { Error } {
+    if data.len() == 0 { return }
+    let rc = Native.write(s.fd.borrow().raw_fd(), s.session, data, ms)
+    if rc == -2 { fail .Timeout }
+    if rc != 0 { fail .Write }
+}
+
+pub fn dial(endpoint: str, ms: u64) -> Stream
+    needs { Native, std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error }
+{
+    let start = std.sys.Clock.now()
+    if (try std.sys.SocketAddr.parse(endpoint)).ok() is .Some(addr) {
+        return connect_addr(addr, ms)?
+    }
+    let sep = endpoint.find(":") catch { _ => fail .Resolve }
+    let name = endpoint[0..sep].clone()
+    let port = std.num.parse_u64(endpoint[sep + 1..]) catch { _ => fail .Resolve }
+    if port == 0 || port > 65535 { fail .Resolve }
+    let ips = std.sys.Dns.resolve(name) catch { _ => fail .Resolve }
+    for ip in ips {
+        let elapsed = (std.sys.Clock.now() - start) / 1_000_000
+        if elapsed >= ms { fail .Timeout }
+        let addr = std.sys.SocketAddr.parse_ip(ip, port.to_u16()) catch { _ => continue }
+        let sock = connect_addr(addr, ms - elapsed) catch { _ => continue }
+        return move sock
+    }
+    fail .Connect
+}
+
+priv fn connect_addr(addr: std.sys.SocketAddr, ms: u64) -> Stream
+    needs { Native, std.sys.Net } fails { Error }
+{
+    let timeout = std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: ((ms % 1000) * 1000000).to_i64() }
+    let fd = std.sys.Net.connect(addr, .Some(timeout)) catch { _ => fail .Connect }
+    Stream.take(move fd)?
+}
+
+pub fn dev_identity() -> (std.bytes.Bytes, std.bytes.Bytes) needs { Native } fails { Error } {
+    let cert = std.bytes.Bytes.new()
+    let key = std.bytes.Bytes.new()
+    cert.resize(8192, 0)
+    key.resize(8192, 0)
+    let nc: u32 = 0
+    let nk: u32 = 0
+    if Native.dev_identity(mut cert.slice_mut(0, 8192), mut key.slice_mut(0, 8192), mut nc, mut nk) != 1 { fail .Tls }
+    cert.truncate(nc.to_u64())
+    key.truncate(nk.to_u64())
+    (cert, key)
+}

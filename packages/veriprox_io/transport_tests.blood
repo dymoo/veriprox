@@ -1,0 +1,75 @@
+namespace veriprox.io
+
+test "live peer address, nonblocking timeouts and bounded reads on an accepted socket" {
+    provide { Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        init()?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+
+        defer std.sys.Net.close_quiet(move client)
+        assert wait_listener(listener, 500)
+        let fd = std.sys.Net.accept(listener)?
+        let conn = Stream.take(move fd)?
+        defer conn.close()
+        assert conn.peer() == .Some("127.0.0.1")
+        let buf = std.bytes.Bytes.new()
+        assert (try conn.read(mut buf, 10)) == .Err(.Timeout)
+        std.sys.Net.send(client, b"hello")?
+        assert conn.read(mut buf, 500)? == 5
+        assert buf.to_str()? == "hello"
+        conn.write(b"ok", 500)?
+        buf.clear()
+        assert std.sys.Net.recv(client, mut buf)? == 2
+        assert buf.to_str()? == "ok"
+    }
+}
+
+test "OpenSSL loopback negotiates the expected SAN and captures the ClientHello" {
+    provide { Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        init()?
+        let (cert, key) = dev_identity()?
+        let server = TlsContext.server(cert, key)?
+        defer server.close()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let expiry = server.expiry
+            let sender = fork { send_tls(port, cert, key, expiry) }
+            let result = try receive_tls(listener, server)
+            let ok = std.tasks.Task.join_ok(move sender)
+            assert result.is_ok()
+            assert ok
+        }
+    }
+}
+
+priv fn send_tls(port: u16, cert: std.bytes.Bytes, key: std.bytes.Bytes, expiry: i64) -> bool needs { Native, std.sys.Net } {
+    let client = TlsContext.origin(cert, key, cert) catch { _ => return false }
+    defer client.close()
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => return false }
+    let conn = Stream.take(move fd) catch { _ => return false }
+    defer conn.close()
+    let empty = std.bytes.Bytes.new()
+    conn.handshake(client, "localhost", mut empty.slice_mut(0, 0), 3000) catch { _ => return false }
+    conn.write(b"hello", 1000) catch { _ => return false }
+    conn.peer_expiry() == expiry
+}
+
+priv fn receive_tls(listener: std.os.Fd, server: TlsContext)
+    needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.test.Asserts } fails { Error }
+{
+    let incoming = std.sys.Net.accept(listener) catch { _ => fail .Read }
+    let conn = Stream.take(move incoming)?
+    defer conn.close()
+    let hello = std.bytes.Bytes.new()
+    hello.resize(65540, 0)
+    conn.handshake(server, "", mut hello.slice_mut(0, 65540), 3000)?
+    assert conn.sni() == .Some("localhost") && !conn.h2()
+    assert hello.view_of()[0] == 22
+    let buf = std.bytes.Bytes.new()
+    assert conn.read(mut buf, 500)? == 5
+    assert (buf.to_str() ?? "") == "hello"
+}
