@@ -11,8 +11,8 @@ Package {
     test_deps: [Dep { name: "verify", source: .Blood }]
     deps: [
         Dep { name: "veriprox_io", allow_ffi: true, caps: [.Net, .Clock, .Fs] }
-        Dep { name: "http.h3", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "quic", source: .Blood, caps: [.Clock, .Fs, .Net], allow_ffi: true }
+        Dep { name: "vp_h3", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "quic", caps: [.Clock, .Fs, .Net], allow_ffi: true }
         Dep { name: "veriprox_core" }
         Dep { name: "veriprox_tunnel", caps: [.Clock] }
         Dep { name: "veriprox_k8s", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
