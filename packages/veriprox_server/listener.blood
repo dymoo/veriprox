@@ -18,7 +18,7 @@ priv fn Listener.close(move listener: Listener) needs { std.sys.Net } {
     if move socket is .Some(fd) { std.sys.Net.close_quiet(move fd) }
 }
 
-priv struct ServerIdentity {
+pub struct ServerIdentity {
     priv cert: std.bytes.Bytes
     priv key: std.bytes.Bytes
     priv expiry: i64
@@ -82,14 +82,15 @@ priv fn proxy_worker(
         .Some(move tls)
     } else { .None }
     defer { if move ctx is .Some(tls) { tls.close() } }
-    run_worker(queue, traffic, rt, m, ctx, jobs, key)
+    run_worker(queue, traffic, rt, m, mut ctx, jobs, key)
 }
 
 priv fn run_worker(
     queue: std.sync.Channel<Accepted>, traffic: Traffic, rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
-    m: ProxyMetrics, ctx: Option<veriprox.io.TlsContext>, jobs: std.sync.Channel<StreamJob>, key: std.crypto.SipKey,
+    m: ProxyMetrics, mut ctx: Option<veriprox.io.TlsContext>, jobs: std.sync.Channel<StreamJob>, key: std.crypto.SipKey,
 ) needs { veriprox.io.Native, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Poll, AuditSink } {
     let snapshot = Snapshot.read(rt)
+    let loaded: u64 = 1
     loop {
         let incoming = queue.recv() catch { _ => return }
         defer { let _ = traffic.open.fetch_sub(1, .AcqRel) }
@@ -100,10 +101,17 @@ priv fn run_worker(
         defer m.active_connections.dec()
         let hello = std.bytes.Bytes.new()
         if tls {
-            let .Some(context) = ctx else { stream.close(); continue }
-            hello.resize(65540, 0)
-            stream.handshake(context, "", mut hello.slice_mut(0, 65540), snapshot.router.config.limits.header_timeout_ms) catch {
-                _ => { stream.close(); continue }
+            let wanted = traffic.tls_epoch.load(.Acquire)
+            if wanted != loaded {
+                let .Some(next) = traffic.tls_material.with { store => store.clone() } else { stream.close(); continue }
+                let replacement = veriprox.io.TlsContext.server(next.cert, next.key) catch { _ => { stream.close(); continue } }
+                let old = std.mem.replace(mut ctx, .Some(move replacement))
+                if move old is .Some(previous) { previous.close() }
+                loaded = wanted
+            }
+            if !handshake_client(mut stream, ctx, mut hello, snapshot.router.config.limits.header_timeout_ms) {
+                stream.close()
+                continue
             }
         }
         let .Some(peer) = stream.peer() else { stream.close(); continue }
@@ -149,7 +157,7 @@ pub fn run_server(cfg: veriprox.core.ProxyConfig, sip_key: std.crypto.SipKey, co
     defer admin.close()
     let exporter = Listener.bind(cfg.listeners.metrics)?
     defer exporter.close()
-    let signals = std.sys.Signals.open([.Term, .Int])?
+    let signals = std.sys.Signals.open([.Term, .Int, .Hup])?
     defer { let _ = try signals.close() }
     let maximum = cfg.limits.max_connections
     let workers = std.num.min(maximum, 128)
@@ -193,9 +201,17 @@ pub fn run_server(cfg: veriprox.core.ProxyConfig, sip_key: std.crypto.SipKey, co
         let e = fork { probe_loop(rt, traffic, m) }
         let kube = fork { controller_loop(controller, cfg, rt, traffic, m) }
         let logs = fork { send_logs(traffic, m, cfg.observability.loki_push_url) }
+        let checked = std.sys.Clock.now()
         loop {
             let event = std.sys.Signals.wait(signals, .Some(250000000)) catch { _ => break }
-            if event.is_some() || traffic.draining.load(.Acquire) { break }
+            if traffic.draining.load(.Acquire) || event is .Some(.Term) | .Some(.Int) { break }
+            let now = std.sys.Clock.now()
+            if (event is .Some(.Hup)) || now - checked >= 30000000000 {
+                checked = now
+                if cfg.listeners.https is .Some(tls) {
+                    if tls.cert_pem_path.is_some() { refresh_tls(traffic, m, tls, identity) }
+                }
+            }
         }
         traffic.ready.store(false, .Release)
         traffic.draining.store(true, .Release)
@@ -213,4 +229,44 @@ pub fn run_server(cfg: veriprox.core.ProxyConfig, sip_key: std.crypto.SipKey, co
         std.tasks.Task.join_ok(move logs)
     }
     if !started { fail veriprox.io.Error.Bind }
+}
+
+priv fn handshake_client(
+    mut stream: veriprox.io.Stream, ctx: Option<veriprox.io.TlsContext>, mut hello: std.bytes.Bytes, ms: u64,
+) -> bool needs { veriprox.io.Native } {
+    let .Some(context) = ctx else { return false }
+    hello.resize(65540, 0)
+    (try stream.handshake(context, "", mut hello.slice_mut(0, 65540), ms)).is_ok()
+}
+
+/// Validate both transports before publishing a new certificate. If a
+/// projected Secret changes between reads and the pair does not match, the
+/// previous generation keeps serving until a later complete read succeeds.
+priv fn refresh_tls(
+    t: Traffic, m: ProxyMetrics, tls: veriprox.core.HttpsConfig, initial: Option<ServerIdentity>,
+) needs { veriprox.io.Native, std.sys.Fs, std.sys.Clock, quic.Native, std.sys.Stdio } {
+    let next = load_identity(tls) catch { _ => {
+        std.sys.Stdio.eprintln(r#"{"event":"tls_reload_rejected","action":"keep_previous"}"#)
+        m.reloaded(false, 0)
+        return
+    } }
+    let changed = t.tls_material.with { current =>
+        let prev = current.clone() ?? (initial.clone() ?? return false)
+        std.hash.blake3(prev.cert.view_of()) != std.hash.blake3(next.cert.view_of())
+    }
+    if !changed { return }
+    if tls.enable_http3 {
+        let ctx = quic.ServerTlsCtx.new(quic.ServerConfig {
+            cert_pem: next.cert.clone(), key_pem: next.key.clone(),
+        }) catch { _ => {
+            std.sys.Stdio.eprintln(r#"{"event":"quic_reload_rejected","action":"keep_previous"}"#)
+            m.reloaded(false, 0)
+            return
+        } }
+        ctx.close()
+    }
+    t.tls_material.with { mut store => store = .Some(next.clone()) }
+    let epoch = t.tls_epoch.fetch_add(1, .AcqRel) + 1
+    let _ = try m.tls_server_cert_not_after_seconds.set(["default"], next.expiry)
+    std.sys.Stdio.eprintln("{\"event\":\"tls_reloaded\",\"generation\":$epoch}")
 }

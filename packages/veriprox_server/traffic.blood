@@ -35,6 +35,8 @@ pub struct Traffic {
     priv pools: Vec<std.sync.Mutex<Balancer>>
     priv keys: std.sync.Mutex<KeyCache>
     pub logs: std.sync.Channel<str>
+    pub tls_epoch: std.sync.Atomic<u64>
+    pub tls_material: std.sync.Mutex<Option<ServerIdentity>>
     pub epoch: std.sync.Atomic<u64>
     pub draining: std.sync.Atomic<bool>
     pub ready: std.sync.Atomic<bool>
@@ -65,6 +67,8 @@ pub fn Traffic.new(waf: veriprox.core.WafGlobalConfig, key: std.crypto.SipKey) -
     }
     Traffic {
         shards, pools, keys: std.sync.Mutex.new(KeyCache {}), logs: std.sync.Channel.new<str>(256),
+        tls_epoch: std.sync.Atomic.new<u64>(1),
+        tls_material: std.sync.Mutex.new<Option<ServerIdentity>>(.None),
         epoch: std.sync.Atomic.new<u64>(1),
         draining: std.sync.Atomic.new<bool>(false),
         ready: std.sync.Atomic.new<bool>(true),
@@ -74,7 +78,8 @@ pub fn Traffic.new(waf: veriprox.core.WafGlobalConfig, key: std.crypto.SipKey) -
 }
 
 pub fn Traffic.close(move traffic: Traffic) {
-    let Traffic { shards, pools, keys, logs, .. } = traffic
+    let Traffic { shards, pools, keys, logs, tls_material, .. } = traffic
+    let _ = std.sync.Mutex.into_inner(move tls_material)
     logs.release()
     let _ = std.sync.Mutex.into_inner(move keys)
     shards.drain_with { move m => { let _ = std.sync.Mutex.into_inner(move m) } }

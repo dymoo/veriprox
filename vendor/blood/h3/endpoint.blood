@@ -1939,3 +1939,7 @@ pub fn Server.backpressured(s: Server, conn_id: u64, id: quic.StreamId) -> bool 
 pub fn Server.take_profile(mut s: Server, id: u64) -> std.bytes.Bytes needs { quic.Native } {
     s.qsrv.take_profile(id)
 }
+
+pub fn Server.replace_tls(mut s: Server, config: quic.ServerConfig) needs { quic.Native } fails { Error } {
+    s.qsrv.replace_tls(config) catch { e => fail map_quic_err(e) }
+}

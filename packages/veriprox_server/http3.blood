@@ -157,7 +157,16 @@ priv fn serve_quic(
     defer Streams.close(move streams)
     let peers: Map<u64, QuicPeer> = Map.new()
     let stopping: Option<u64> = .None
+    let tls_epoch: u64 = 1
     loop {
+        let wanted = traffic.tls_epoch.load(.Acquire)
+        if wanted != tls_epoch {
+            let updated = traffic.tls_material.with { store => store.clone() }
+            if updated is .Some(next) {
+                let replacement = quic.ServerConfig { cert_pem: next.cert, key_pem: next.key }
+                if (try server.replace_tls(replacement)).is_ok() { tls_epoch = wanted }
+            }
+        }
         if traffic.draining.load(.Acquire) {
             if stopping.is_none() {
                 stopping = .Some(std.sys.Clock.now())

@@ -183,6 +183,9 @@ SSL_CTX *vp_context(const unsigned char *cert, size_t clen, const unsigned char 
     if (!ctx) return NULL;
     if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1 ||
         !load_identity(ctx, cert, clen, key, klen)) goto bad;
+    X509 *leaf = SSL_CTX_get0_certificate(ctx);
+    if (!leaf || X509_cmp_current_time(X509_get0_notBefore(leaf)) >= 0 ||
+        X509_cmp_current_time(X509_get0_notAfter(leaf)) <= 0) goto bad;
     SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION);
     if (server) {
         SSL_CTX_set_alpn_select_cb(ctx, alpn, NULL);

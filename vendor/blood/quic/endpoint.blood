@@ -1351,3 +1351,11 @@ pub fn Server.take_profile(mut s: Server, id: u64) -> std.bytes.Bytes needs { Na
     let slot = s.slot_for(id) catch { _ => return std.bytes.Bytes.new() }
     s.peers[slot].conn.take_profile()
 }
+
+// A new server context applies only to future connections. Existing
+// connections hold their own reference to the original native context.
+pub fn Server.replace_tls(mut s: Server, config: ServerConfig) needs { Native } fails { Error } {
+    let next = ServerTlsCtx.new(config)?
+    let old = std.mem.replace(mut s.tls, move next)
+    old.close()
+}

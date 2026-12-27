@@ -569,6 +569,43 @@ class Live(unittest.TestCase):
                     log.seek(0)
                     self.assertNotIn(b"fixture-v", log.read())
 
+    def test_certificate_rotation(self):
+        with origin("app") as a, tempfile.TemporaryDirectory() as before, tempfile.TemporaryDirectory() as after:
+            _, first = tls_fixture(before)
+            _, second = tls_fixture(after)
+            cert = Path(before, "live.crt")
+            key = Path(before, "live.key")
+            cert.write_bytes(Path(first).read_bytes())
+            key.write_bytes(Path(before, "key.pem").read_bytes())
+            cfg = configuration(a.server_port, https=True)
+            cfg["listeners"]["https"].update(self_signed_dev=False, enable_http3=True,
+                                               cert_pem_path=str(cert), key_pem_path=str(key))
+            port = port_of(cfg, "https")
+
+            def check(ca, flag):
+                cmd = [os.environ.get("VERIPROX_CURL", "curl"), "--silent", "--max-time", "3",
+                       "--noproxy", "*", "--cacert", ca, flag, "--resolve", f"localhost:{port}:127.0.0.1",
+                       f"https://localhost:{port}/"]
+                res = subprocess.run(cmd, capture_output=True)
+                return res.returncode == 0 and res.stdout == b"app"
+
+            with running(cfg) as (p, _), contextlib.closing(connect(cfg, "https")) as established:
+                self.assertEqual(exchange(established, host="localhost")[0], 200)
+                original = established.sock
+                self.assertTrue(check(first, "--http3-only"))
+                key.write_bytes(Path(after, "key.pem").read_bytes())
+                p.send_signal(signal.SIGHUP)
+                eventually(lambda: b"veriprox_config_reloads_rejected_total 1" in
+                           request(cfg, "metrics", path="/metrics")[1])
+                self.assertTrue(check(first, "--http2"))
+                self.assertTrue(check(first, "--http3-only"))
+                cert.write_bytes(Path(second).read_bytes())
+                p.send_signal(signal.SIGHUP)
+                eventually(lambda: check(second, "--http2"))
+                eventually(lambda: check(second, "--http3-only"))
+                self.assertEqual(exchange(established, host="localhost")[0], 200)
+                self.assertIs(established.sock, original)
+
     def test_pinned_origin(self):
         with tempfile.TemporaryDirectory() as d:
             def pem(name):
