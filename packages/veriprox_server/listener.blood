@@ -1,0 +1,183 @@
+namespace veriprox.server
+
+/// Own all bound listeners before publishing readiness. A failed bind
+/// unwinds startup, never a silently missing admin or metrics listener.
+priv struct Listener {
+    priv socket: Option<std.os.Fd>
+}
+
+priv fn Listener.bind(address: Option<str>) -> Listener needs { std.sys.Net } fails { veriprox.io.Error } {
+    let .Some(name) = address else { return Listener { socket: .None } }
+    let addr = std.sys.SocketAddr.parse(name) catch { _ => fail .Bind }
+    let socket = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 }) catch { _ => fail .Bind }
+    Listener { socket: .Some(move socket) }
+}
+
+priv fn Listener.close(move listener: Listener) needs { std.sys.Net } {
+    let Listener { socket } = listener
+    if move socket is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+priv struct ServerIdentity {
+    priv cert: std.bytes.Bytes
+    priv key: std.bytes.Bytes
+    priv expiry: i64
+}
+
+priv fn load_identity(h: veriprox.core.HttpsConfig) -> ServerIdentity
+    needs { veriprox.io.Native, std.sys.Fs } fails { veriprox.io.Error }
+{
+    let (cert, key) = if h.cert_pem_path is .Some(path) {
+        let private_path = h.key_pem_path ?? fail .Tls
+        let c = std.sys.Fs.read(path) catch { _ => fail .Tls }
+        let k = std.sys.Fs.read(private_path) catch { _ => fail .Tls }
+        let chain = std.bytes.Bytes.new()
+        let private_key = std.bytes.Bytes.new()
+        chain.push_bytes(c)
+        private_key.push_bytes(k)
+        (chain, private_key)
+    } else {
+        if !h.self_signed_dev { fail .Tls }
+        veriprox.io.dev_identity()?
+    }
+    let ctx = veriprox.io.TlsContext.server(cert, key)?
+    defer ctx.close()
+    ServerIdentity { cert, key, expiry: ctx.expiry }
+}
+
+priv linear struct Accepted {
+    priv fd: std.os.Fd
+    priv tls: bool
+}
+
+priv fn accept_loop(
+    listener: Listener, tls: bool, queue: std.sync.Channel<Accepted>, traffic: Traffic, max_connections: u64,
+) needs { veriprox.io.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let .Some(fd) = listener.socket else { return }
+    while !traffic.draining.load(.Acquire) {
+        if !veriprox.io.wait_listener(fd, 100) { continue }
+        let client = std.sys.Net.accept(fd) catch { _ => continue }
+        if traffic.open.fetch_add(1, .AcqRel) >= max_connections {
+            let _ = traffic.open.fetch_sub(1, .AcqRel)
+            std.sys.Net.close_quiet(move client)
+            continue
+        }
+        match queue.try_send(Accepted { fd: client, tls }) {
+            .Ok(()) => ()
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let _ = traffic.open.fetch_sub(1, .AcqRel)
+                let Accepted { fd: dropped, .. } = item
+                std.sys.Net.close_quiet(move dropped)
+            }
+        }
+    }
+}
+
+priv fn proxy_worker(
+    queue: std.sync.Channel<Accepted>, traffic: Traffic, rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    m: ProxyMetrics, identity: Option<ServerIdentity>,
+) needs { veriprox.io.Native, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Poll, AuditSink } {
+    let ctx: Option<veriprox.io.TlsContext> = if identity is .Some(material) {
+        let tls = veriprox.io.TlsContext.server(material.cert, material.key) catch { _ => return }
+        .Some(move tls)
+    } else { .None }
+    defer { if move ctx is .Some(tls) { tls.close() } }
+    run_worker(queue, traffic, rt, m, ctx)
+}
+
+priv fn run_worker(
+    queue: std.sync.Channel<Accepted>, traffic: Traffic, rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    m: ProxyMetrics, ctx: Option<veriprox.io.TlsContext>,
+) needs { veriprox.io.Native, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Poll, AuditSink } {
+    let snapshot = Snapshot.read(rt)
+    loop {
+        let incoming = queue.recv() catch { _ => return }
+        defer { let _ = traffic.open.fetch_sub(1, .AcqRel) }
+        let Accepted { fd, tls } = incoming
+        if traffic.draining.load(.Acquire) { std.sys.Net.close_quiet(move fd); continue }
+        let stream = veriprox.io.Stream.take(move fd) catch { _ => continue }
+        m.active_connections.inc()
+        defer m.active_connections.dec()
+        let hello = std.bytes.Bytes.new()
+        if tls {
+            let .Some(context) = ctx else { stream.close(); continue }
+            hello.resize(65540, 0)
+            stream.handshake(context, "", mut hello.slice_mut(0, 65540), snapshot.router.config.limits.header_timeout_ms) catch {
+                _ => { stream.close(); continue }
+            }
+        }
+        let .Some(peer) = stream.peer() else { stream.close(); continue }
+        let sni: Option<str> = if tls { .Some(stream.sni() ?? "") } else { Option<str>.None }
+        let profile = veriprox.core.parse_tls_client_hello(hello)
+        serve_http1(move stream, peer, sni, profile, mut snapshot, rt, traffic, m)
+    }
+}
+
+pub fn run_server(cfg: veriprox.core.ProxyConfig, sip_key: std.crypto.SipKey)
+    needs { veriprox.io.Native, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, AuditSink }
+    fails { veriprox.core.RouterCompileError, sketch.Error, metrics.Error, veriprox.io.Error, std.sys.IoError }
+{
+    veriprox.io.init()?
+    let rt = std.sync.Shared.new_mutex<RuntimeState>(RuntimeState.from_config(cfg, sip_key, 42)?)
+    defer std.sync.Shared.release_mutex(move rt)
+    if !check_origin_identities(cfg) { fail veriprox.io.Error.Tls }
+    let m = ProxyMetrics.new()?
+    defer m.close()
+    let traffic = Traffic.new(cfg.waf, sip_key)?
+    defer traffic.close()
+    let identity: Option<ServerIdentity> = match cfg.listeners.https {
+        .Some(h) => .Some(load_identity(h)?)
+        .None => .None
+    }
+    if identity is .Some(material) {
+        let _ = try m.tls_server_cert_not_after_seconds.set(["default"], material.expiry)
+    }
+    let secure_addr: Option<str> = match cfg.listeners.https {
+        .Some(h) => .Some(h.listen.clone())
+        .None => .None
+    }
+    let plain = Listener.bind(cfg.listeners.http)?
+    defer plain.close()
+    let secure = Listener.bind(secure_addr)?
+    defer secure.close()
+    let admin = Listener.bind(cfg.listeners.admin)?
+    defer admin.close()
+    let exporter = Listener.bind(cfg.listeners.metrics)?
+    defer exporter.close()
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer { let _ = try signals.close() }
+    let maximum = cfg.limits.max_connections
+    let workers = std.num.min(maximum, 128)
+    let queue = std.sync.Channel.new<Accepted>(std.num.min(maximum, 256))
+    defer queue.close_drain { move item =>
+        let Accepted { fd, .. } = item
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sys.Stdio.eprintln(r#"{"event":"listening","version":"veriprox"}"#)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..workers {
+            let w = fork { proxy_worker(queue, traffic, rt, m, identity) }
+            tasks.push_linear(move w)
+        }
+        let a = fork { accept_loop(plain, false, queue, traffic, maximum) }
+        let b = fork { accept_loop(secure, true, queue, traffic, maximum) }
+        let c = fork { serve_control(admin, false, rt, traffic, m) }
+        let d = fork { serve_control(exporter, true, rt, traffic, m) }
+        let e = fork { probe_loop(rt, traffic, m) }
+        loop {
+            let event = std.sys.Signals.wait(signals, .Some(250000000)) catch { _ => break }
+            if event.is_some() || traffic.draining.load(.Acquire) { break }
+        }
+        traffic.ready.store(false, .Release)
+        traffic.draining.store(true, .Release)
+        veriprox.io.begin_drain(cfg.observability.graceful_shutdown_secs * 1000)
+        queue.close()
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+        std.tasks.Task.join_ok(move d)
+        std.tasks.Task.join_ok(move e)
+        tasks.drain_with { move task => std.tasks.Task.join_ok(move task) }
+    }
+}

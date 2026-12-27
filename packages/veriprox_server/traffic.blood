@@ -1,0 +1,280 @@
+namespace veriprox.server
+
+priv const SHARD_COUNT: u64 = 64
+
+/// Limits must hold across workers. All requests to a protected route share
+/// a shard, and separate routes retain independent budgets and windows even
+/// when they hash to the same shard. Ordinary WAF traffic shards by peer.
+priv struct Guard {
+    priv route: str
+    priv shield: veriprox.core.SwarmShield
+}
+
+priv struct Shard {
+    priv waf: veriprox.core.WafState
+    priv guards: Vec<Guard>
+    priv key: std.crypto.SipKey
+    priv epoch: u64
+}
+
+priv struct EndpointState {
+    priv failed_until: u64 = 0
+    priv healthy: bool = true
+    priv probed: bool = false
+    priv peer_expiry: i64 = -1
+}
+
+priv struct Balancer {
+    priv cursor: u64 = 0
+    priv epoch: u64 = 0
+    priv endpoints: Map<str, EndpointState> = Map.new()
+}
+
+pub struct Traffic {
+    priv shards: Vec<std.sync.Mutex<Shard>>
+    priv pools: Vec<std.sync.Mutex<Balancer>>
+    pub epoch: std.sync.Atomic<u64>
+    pub draining: std.sync.Atomic<bool>
+    pub ready: std.sync.Atomic<bool>
+    pub tarpits: std.sync.Atomic<u64>
+    pub open: std.sync.Atomic<u64>
+}
+
+priv fn shard_for(key: str) -> u64 {
+    let (hash, _) = veriprox.core.blake3_hash_pair("veriprox.shard", key)
+    hash % SHARD_COUNT
+}
+
+priv fn per_shard(n: u64) -> u64 { (n + SHARD_COUNT - 1) / SHARD_COUNT }
+
+pub fn Traffic.new(waf: veriprox.core.WafGlobalConfig, key: std.crypto.SipKey) -> Traffic fails { sketch.Error } {
+    let shards: Vec<std.sync.Mutex<Shard>> = Vec.with_capacity(SHARD_COUNT)
+    let pools: Vec<std.sync.Mutex<Balancer>> = Vec.with_capacity(SHARD_COUNT)
+    errdefer shards.drain_with { move item => { let _ = std.sync.Mutex.into_inner(move item) } }
+    errdefer pools.drain_with { move item => { let _ = std.sync.Mutex.into_inner(move item) } }
+    for i in 0..SHARD_COUNT {
+        let idle = Guard { route: "", shield: veriprox.core.SwarmShield.new(key, i)? }
+        let state = Shard {
+            waf: veriprox.core.WafState.new(key, per_shard(waf.max_behavior_entries), per_shard(waf.max_trace_entries)),
+            guards: [idle], key, epoch: 1,
+        }
+        shards.push_linear(std.sync.Mutex.new(move state))
+        pools.push_linear(std.sync.Mutex.new(Balancer {}))
+    }
+    Traffic {
+        shards, pools,
+        epoch: std.sync.Atomic.new<u64>(1),
+        draining: std.sync.Atomic.new<bool>(false),
+        ready: std.sync.Atomic.new<bool>(true),
+        tarpits: std.sync.Atomic.new<u64>(0),
+        open: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+pub fn Traffic.close(move traffic: Traffic) {
+    let Traffic { shards, pools, .. } = traffic
+    shards.drain_with { move m => { let _ = std.sync.Mutex.into_inner(move m) } }
+    pools.drain_with { move m => { let _ = std.sync.Mutex.into_inner(move m) } }
+}
+
+pub struct Snapshot {
+    pub generation: u64
+    pub router: veriprox.core.CompiledRouter
+}
+
+pub fn Snapshot.read(rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>) -> Snapshot {
+    std.sync.Shared.with_mutex(rt) { st => Snapshot { generation: st.generation, router: st.router.clone() } }
+}
+
+pub fn Snapshot.refresh(mut snapshot: Snapshot, traffic: Traffic, rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>) -> bool {
+    if traffic.epoch.load(.Acquire) == snapshot.generation { return false }
+    snapshot = Snapshot.read(rt)
+    true
+}
+
+pub fn Traffic.publish(t: Traffic, rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>) {
+    std.sync.Shared.with_mutex(rt) { st => t.epoch.store(st.generation, .Release) }
+}
+
+pub fn Snapshot.route(s: Snapshot, req: veriprox.core.IncomingRequest) -> Option<u64> {
+    let canon = veriprox.core.canonicalize_target(req.raw_target) catch { _ => return .None }
+    match s.router.match_route(req.host, canon.path, req.method) {
+        .Matched(i) => .Some(i)
+        _ => .None
+    }
+}
+
+priv fn Shard.guard_index(mut sh: Shard, route: str) -> u64 fails { sketch.Error } {
+    if route.is_empty() { return 0 }
+    for i in 1..sh.guards.len() {
+        if sh.guards[i].route == route { return i }
+    }
+    let shield = veriprox.core.SwarmShield.new(sh.key, sh.guards.len())?
+    sh.guards.push(Guard { route: route.clone(), shield })
+    sh.guards.len() - 1
+}
+
+priv fn Shard.refresh(mut sh: Shard, s: Snapshot) {
+    if s.generation <= sh.epoch { return }
+    let cfg = s.router.config
+    sh.waf = veriprox.core.WafState.new(sh.key, per_shard(cfg.waf.max_behavior_entries), per_shard(cfg.waf.max_trace_entries))
+    // A request using a retired snapshot must still be able to return its slot.
+    sh.guards.retain { g =>
+        if g.route.is_empty() || g.shield.snapshot().in_flight_total > 0 { return true }
+        for r in cfg.routes {
+            if g.route == r.id && veriprox.core.route_swarm_enabled(r) { return true }
+        }
+        false
+    }
+    sh.epoch = s.generation
+}
+
+/// The ticket identifies the same shard throughout a request even if a
+/// concurrent reload removes the route or changes its protection settings.
+@derive(Copy)
+pub struct Ticket {
+    priv shard: u64
+}
+
+pub fn Traffic.evaluate(t: Traffic, s: Snapshot, req: veriprox.core.IncomingRequest, idx: Option<u64>)
+    -> Option<(Ticket, Result<veriprox.core.ForwardPermit, veriprox.core.PipelineRejection>)>
+{
+    let id = match idx {
+        .Some(i) if veriprox.core.route_swarm_enabled(s.router.routes[i].config) => s.router.routes[i].config.id.clone()
+        _ => ""
+    }
+    let shard = if id.is_empty() { shard_for(req.peer_ip) } else { shard_for(id) }
+    let ticket = Ticket { shard }
+    t.shards[shard].with { mut sh =>
+        sh.refresh(s)
+        let n = sh.guard_index(id) catch { _ => return .None }
+        .Some((ticket, veriprox.core.evaluate_request_pipeline(s.router, mut sh.waf, mut sh.guards[n].shield, req)))
+    }
+}
+
+pub fn Traffic.finish(
+    t: Traffic, ticket: Ticket, move permit: veriprox.core.ForwardPermit, trust: veriprox.core.TrustConfig,
+    status: u16, cost: u64, latency: u64, now: u64,
+) -> veriprox.core.RedactedAuditLog {
+    let held = permit.has_slot()
+    let route = permit.route_id().to_owned()
+    t.shards[ticket.shard].with { mut sh =>
+        let n: u64 = 0
+        if held {
+            for i in 1..sh.guards.len() {
+                if sh.guards[i].route == route { n = i; break }
+            }
+        }
+        permit.complete(mut sh.waf, mut sh.guards[n].shield, trust, status, cost, latency, now)
+    }
+}
+
+priv fn endpoint_key(route: str, ep: str) -> str { "${route.len()}:$route:$ep" }
+
+priv fn sticky_value(headers: [veriprox.core.HeaderPair], name: str) -> Option<str> {
+    for h in headers {
+        if !veriprox.core.eq_ascii_icase(h.name, "cookie") { continue }
+        for cookie in h.value.split(";") {
+            let sep = cookie.find("=") catch { _ => continue }
+            if cookie[0..sep].trim() == name {
+                let value = cookie[sep + 1..].trim()
+                if !value.is_empty() { return .Some(value) }
+            }
+        }
+    }
+    .None
+}
+
+pub fn Traffic.pick(
+    t: Traffic, generation: u64, route: str, up: veriprox.core.UpstreamConfig,
+    headers: [veriprox.core.HeaderPair], now_ms: u64,
+) -> Option<str> {
+    if up.endpoints.len() == 1 && up.health.is_none() && up.health_check_path.is_none() {
+        return .Some(up.endpoints[0].clone())
+    }
+    let sticky: Option<str> = match up.health_policy().sticky_cookie {
+        .Some(name) => sticky_value(headers, name)
+        .None => .None
+    }
+    t.pools[shard_for(route)].with { mut pool =>
+        if pool.epoch < generation { pool.epoch = generation; pool.endpoints.clear(); pool.cursor = 0 }
+        let count = up.endpoints.len()
+        if count == 0 { return .None }
+        let start = if sticky is .Some(cookie) {
+            let (hash, _) = veriprox.core.blake3_hash_pair("veriprox.cookie", cookie)
+            hash % count
+        } else {
+            let cursor = pool.cursor % count
+            pool.cursor += 1
+            cursor
+        }
+        for i in 0..count {
+            let ep = up.endpoints[(start + i) % count]
+            if pool.endpoints.get_view(endpoint_key(route, ep)) is .Some(state) {
+                if !state.healthy || state.failed_until > now_ms { continue }
+            }
+            return .Some(ep.clone())
+        }
+        .None
+    }
+}
+
+pub fn Traffic.mark(
+    t: Traffic, generation: u64, route: str, ep: str, healthy: bool,
+    probe: bool, expires: i64, retry_at_ms: u64,
+) {
+    t.pools[shard_for(route)].with { mut pool =>
+        if pool.epoch > generation { return }
+        if pool.epoch < generation { pool.epoch = generation; pool.endpoints.clear(); pool.cursor = 0 }
+        let key = endpoint_key(route, ep)
+        let st = pool.endpoints.remove(key) ?? EndpointState {}
+        if probe {
+            st.probed = true
+            st.healthy = healthy
+            if healthy { st.failed_until = 0 }
+        } else if !healthy { st.failed_until = retry_at_ms }
+        if expires > 0 { st.peer_expiry = expires }
+        pool.endpoints.insert(key, st)
+    }
+}
+
+pub fn Traffic.traces(t: Traffic) -> Vec<veriprox.core.WafDecisionTrace> {
+    let traces: Vec<veriprox.core.WafDecisionTrace> = []
+    for i in 0..SHARD_COUNT {
+        t.shards[i].with { sh =>
+            for item in sh.waf.traces { traces.push(item.clone()) }
+        }
+    }
+    traces.sort_by { a, b =>
+        if a.ts_ms < b.ts_ms { .Less } else if a.ts_ms > b.ts_ms { .Greater } else { .Equal }
+    }
+    traces
+}
+
+pub fn Traffic.status(t: Traffic, m: ProxyMetrics) -> veriprox.core.SwarmStatusSnapshot {
+    let total = veriprox.core.SwarmStatusSnapshot {
+        in_flight_total: 0, distinct_principals_est: 0, poisoned_clusters: 0,
+        trap_hits: 0, loop_breaks: 0, budget_denials: 0, mcp_tool_blocks: 0, sketch_memory_bytes: 0,
+    }
+    for i in 0..SHARD_COUNT {
+        t.shards[i].with { sh =>
+            for g in sh.guards {
+                let x = g.shield.snapshot()
+                total.in_flight_total += x.in_flight_total
+                total.distinct_principals_est += x.distinct_principals_est
+                total.poisoned_clusters += x.poisoned_clusters
+                total.trap_hits += x.trap_hits
+                total.loop_breaks += x.loop_breaks
+                total.budget_denials += x.budget_denials
+                total.mcp_tool_blocks += x.mcp_tool_blocks
+                total.sketch_memory_bytes += x.sketch_memory_bytes
+                if !g.route.is_empty() {
+                    let ratio = g.shield.total_errors * 100 / std.num.max(g.shield.total_requests, 1)
+                    let _ = try m.swarm_in_flight_requests.set([g.route.clone()], x.in_flight_total.to_i64())
+                    let _ = try m.swarm_pressure_percent.set([g.route.clone()], ratio.to_i64())
+                }
+            }
+        }
+    }
+    total
+}

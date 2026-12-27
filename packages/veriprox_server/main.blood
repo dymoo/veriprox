@@ -112,7 +112,7 @@ pub fn run_cli_command(args: CliArgs) -> u8
 
 /// Binary entry point (`veriprox.server.main`).
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, veriprox.io.Native } {
         let args = cli.parse<CliArgs>(std.os.args()) catch {
             u => return cli.report(u)
         }
@@ -143,27 +143,19 @@ pub fn main() -> u8 {
             }
         }
 
-        let sip_key = std.crypto.SipKey.random() catch {
-            _ => std.crypto.SipKey.from_bytes(b"veriprox-dev-key")
-        }
-
-        if cfg.observability.emit_access_logs {
-            provide { AuditSink.Stderr } {
-                run_server(cfg, sip_key) catch {
-                    veriprox.core.RouterCompileError.InvalidCidr { cidr } => { std.sys.Stdio.eprintln("invalid cidr: $cidr"); return 1 }
-                    veriprox.core.RouterCompileError.InvalidConfig { reason } => { std.sys.Stdio.eprintln("invalid config: $reason"); return 1 }
-                    std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("io error: $path"); return 1 }
-                    _ => { std.sys.Stdio.eprintln("veriprox server initialization failed"); return 1 }
-                }
-            }
-        } else {
-            provide { AuditSink.Null } {
-                run_server(cfg, sip_key) catch {
-                    veriprox.core.RouterCompileError.InvalidCidr { cidr } => { std.sys.Stdio.eprintln("invalid cidr: $cidr"); return 1 }
-                    veriprox.core.RouterCompileError.InvalidConfig { reason } => { std.sys.Stdio.eprintln("invalid config: $reason"); return 1 }
-                    std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("io error: $path"); return 1 }
-                    _ => { std.sys.Stdio.eprintln("veriprox server initialization failed"); return 1 }
-                }
+        let sip_key = std.crypto.SipKey.random() catch { _ => {
+            std.sys.Stdio.eprintln("veriprox: system entropy unavailable")
+            return 1
+        } }
+        // The active configuration controls emission for each request,
+        // including a PATCH that turns logging on after startup.
+        provide { AuditSink.Stderr } {
+            run_server(cfg, sip_key) catch {
+                veriprox.core.RouterCompileError.InvalidCidr { cidr } => { std.sys.Stdio.eprintln("invalid cidr: $cidr"); return 1 }
+                veriprox.core.RouterCompileError.InvalidConfig { reason } => { std.sys.Stdio.eprintln("invalid config: $reason"); return 1 }
+                veriprox.io.Error.Bind => { std.sys.Stdio.eprintln("listener bind failed"); return 1 }
+                veriprox.io.Error.Tls => { std.sys.Stdio.eprintln("invalid TLS material"); return 1 }
+                _ => { std.sys.Stdio.eprintln("veriprox server initialization failed"); return 1 }
             }
         }
         0

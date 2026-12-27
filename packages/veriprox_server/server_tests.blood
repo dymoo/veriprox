@@ -179,7 +179,7 @@ test "zero-socket proxy E2E: header scrubbing, log redaction, healthcheck suppre
         assert m_deny.status == 403
         if m_ok.body is .Text(prom_text) {
             assert prom_text.contains("veriprox_requests_total")
-            assert prom_text.contains("veriprox_request_duration_seconds_bucket")
+            assert prom_text.contains("veriprox_http_request_duration_seconds_bucket")
             assert prom_text.contains("veriprox_waf_decisions_total")
         } else {
             assert false

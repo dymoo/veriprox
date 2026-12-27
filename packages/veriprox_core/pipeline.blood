@@ -53,6 +53,7 @@ pub linear struct ForwardPermit {
     priv swarm_action: SwarmAction
 }
 
+pub fn ForwardPermit.has_slot(p: ForwardPermit) -> bool { p.swarm_slot_held }
 pub fn ForwardPermit.route_index(p: ForwardPermit) -> u64 { p.route_index }
 pub fn ForwardPermit.route_id(p: ForwardPermit) -> view str { p.route_id }
 pub fn ForwardPermit.canonical_path(p: ForwardPermit) -> view str { p.canonical_path }
@@ -155,6 +156,10 @@ pub linear struct PipelineRejection {
     priv audit: RedactedAuditLog
 }
 
+pub fn PipelineRejection.route_id(r: PipelineRejection) -> view str { r.audit.payload.route_id }
+pub fn PipelineRejection.client_class(r: PipelineRejection) -> view str { r.audit.payload.client_class }
+pub fn PipelineRejection.waf_action(r: PipelineRejection) -> view str { r.audit.payload.waf_action }
+pub fn PipelineRejection.swarm_action(r: PipelineRejection) -> view str { r.audit.payload.swarm_action }
 pub fn PipelineRejection.kind(r: PipelineRejection) -> RejectionKind { r.kind }
 pub fn PipelineRejection.status(r: PipelineRejection) -> u16 { r.status }
 pub fn PipelineRejection.location(r: PipelineRejection) -> view str { r.location }

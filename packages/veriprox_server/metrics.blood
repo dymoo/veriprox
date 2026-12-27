@@ -1,126 +1,170 @@
 namespace veriprox.server
 
-/// Lock-free, bounded-cardinality Prometheus & OpenMetrics telemetry backed by
-/// Blood's pure `pkg/metrics` (32-stripe cache-line-padded atomics, zero FFI).
-/// Structurally linear (cannot be leaked) AND `Shareable` across `fork` tasks!
+/// Metric handles are shared by scoped workers. The method and signal labels
+/// come from finite sets; route IDs and destinations come from validated config.
 pub struct ProxyMetrics {
     pub registry: metrics.Registry
-    pub requests_total: metrics.CounterVec
-    pub request_duration_secs: metrics.HistogramVec
-    pub waf_decisions_total: metrics.CounterVec
-    pub swarm_decisions_total: metrics.CounterVec
-    pub client_profiles_total: metrics.CounterVec
-    pub gate_denials_total: metrics.CounterVec
-    pub config_reloads_total: metrics.CounterVec
+    pub requests_total: metrics.Counter
+    pub requests_forwarded_total: metrics.Counter
+    pub requests_blocked_gate_total: metrics.Counter
+    pub requests_blocked_waf_total: metrics.Counter
+    pub requests_rejected_parse_total: metrics.Counter
+    pub upstream_errors_total: metrics.Counter
+    pub websocket_upgrades_total: metrics.Counter
+    pub config_reloads_ok_total: metrics.Counter
+    pub config_reloads_rejected_total: metrics.Counter
+    pub loki_dropped_total: metrics.Counter
+    pub k8s_reconcile_errors_total: metrics.Counter
+    pub config_generation: metrics.Gauge
+    pub config_last_reload_timestamp_seconds: metrics.Gauge
     pub active_connections: metrics.Gauge
-    pub tunnel_active_conns: metrics.Gauge
-    pub cert_expiry_seconds: metrics.Gauge
+    pub tarpit_active: metrics.Gauge
+    pub process_resident_memory_bytes: metrics.Gauge
+    pub process_open_fds: metrics.Gauge
+    pub build_info: metrics.GaugeVec
+    pub http_requests_total: metrics.CounterVec
+    pub http_request_duration_seconds: metrics.HistogramVec
+    pub client_profiles_total: metrics.CounterVec
+    pub gate_decisions_total: metrics.CounterVec
+    pub gate_denials_total: metrics.CounterVec
+    pub access_jwt_verifications_total: metrics.CounterVec
+    pub waf_decisions_total: metrics.CounterVec
+    pub waf_signals_total: metrics.CounterVec
+    pub swarm_events_total: metrics.CounterVec
+    pub swarm_decisions_total: metrics.CounterVec
+    pub swarm_pressure_percent: metrics.GaugeVec
+    pub swarm_in_flight_requests: metrics.GaugeVec
+    pub upstream_healthy: metrics.GaugeVec
+    pub upstream_errors_labeled_total: metrics.CounterVec
+    pub tls_server_cert_not_after_seconds: metrics.GaugeVec
+    pub upstream_mtls_cert_not_after_seconds: metrics.GaugeVec
+    pub upstream_mtls_probe_success: metrics.GaugeVec
+    pub tunnel_ha_connections: metrics.GaugeVec
+    pub config_reloads_total: metrics.CounterVec
 }
 
 pub fn ProxyMetrics.new() -> ProxyMetrics fails { metrics.Error } {
     let reg = metrics.Registry.new()
     errdefer reg.close()
-
-    let requests_total = reg.counter_vec(
-        "veriprox_requests_total",
-        "Total HTTP requests handled by veriprox",
-        ["route", "method", "status_class"],
-    )?
-    errdefer requests_total.close()
-
-    let latency_buckets: [f64; 12] = [
+    let buckets: [f64; 12] = [
         0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01,
         0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
     ]
-    let request_duration_secs = reg.histogram_vec(
-        "veriprox_request_duration_seconds",
-        "End-to-end request handling latency in seconds",
-        ["route"],
-        latency_buckets,
-    )?
-    errdefer request_duration_secs.close()
-
-    let waf_decisions_total = reg.counter_vec(
-        "veriprox_waf_decisions_total",
-        "Day-0 O(n) WAF decisions by route and action",
-        ["route", "action"],
-    )?
-    errdefer waf_decisions_total.close()
-
-    let swarm_decisions_total = reg.counter_vec(
-        "veriprox_swarm_decisions_total",
-        "Anti-agent-swarm shield decisions by route and action",
-        ["route", "action"],
-    )?
-    errdefer swarm_decisions_total.close()
-
-    let client_profiles_total = reg.counter_vec(
-        "veriprox_client_profiles_total",
-        "Classified client profiles (TLS JA4 + HTTP JA4H)",
-        ["client_class"],
-    )?
-    errdefer client_profiles_total.close()
-
-    let gate_denials_total = reg.counter_vec(
-        "veriprox_gate_denials_total",
-        "Zero-trust gate denials by route and gate type",
-        ["route", "gate"],
-    )?
-    errdefer gate_denials_total.close()
-
-    let config_reloads_total = reg.counter_vec(
-        "veriprox_config_reloads_total",
-        "Atomic Admin API / K8s configuration reloads by outcome",
-        ["outcome"],
-    )?
-    errdefer config_reloads_total.close()
-
-    let active_connections = reg.gauge(
-        "veriprox_active_connections",
-        "Current open client connections",
-    )?
+    let requests_total = reg.counter("veriprox_requests_total", "All handled requests")?
+    errdefer requests_total.close()
+    let requests_forwarded_total = reg.counter("veriprox_requests_forwarded_total", "Requests submitted to an origin")?
+    errdefer requests_forwarded_total.close()
+    let requests_blocked_gate_total = reg.counter("veriprox_requests_blocked_gate_total", "Requests refused by a gate")?
+    errdefer requests_blocked_gate_total.close()
+    let requests_blocked_waf_total = reg.counter("veriprox_requests_blocked_waf_total", "Requests refused by the WAF")?
+    errdefer requests_blocked_waf_total.close()
+    let requests_rejected_parse_total = reg.counter("veriprox_requests_rejected_parse_total", "Requests rejected while reading a message")?
+    errdefer requests_rejected_parse_total.close()
+    let upstream_errors_total = reg.counter("veriprox_upstream_errors_total", "Failed origin exchanges")?
+    errdefer upstream_errors_total.close()
+    let websocket_upgrades_total = reg.counter("veriprox_websocket_upgrades_total", "Established WebSocket tunnels")?
+    errdefer websocket_upgrades_total.close()
+    let config_reloads_ok_total = reg.counter("veriprox_config_reloads_ok_total", "Committed configuration changes")?
+    errdefer config_reloads_ok_total.close()
+    let config_reloads_rejected_total = reg.counter("veriprox_config_reloads_rejected_total", "Rejected configuration changes")?
+    errdefer config_reloads_rejected_total.close()
+    let loki_dropped_total = reg.counter("veriprox_loki_dropped_total", "Log entries dropped at the queue or destination")?
+    errdefer loki_dropped_total.close()
+    let k8s_reconcile_errors_total = reg.counter("veriprox_k8s_reconcile_errors_total", "Kubernetes snapshots rejected or unavailable")?
+    errdefer k8s_reconcile_errors_total.close()
+    let config_generation = reg.gauge("veriprox_config_generation", "Current generation")?
+    errdefer config_generation.close()
+    let config_last_reload_timestamp_seconds = reg.gauge("veriprox_config_last_reload_timestamp_seconds", "Last successful reload in Unix seconds")?
+    errdefer config_last_reload_timestamp_seconds.close()
+    let active_connections = reg.gauge("veriprox_active_connections", "Open TCP proxy connections and QUIC sessions")?
     errdefer active_connections.close()
-
-    let tunnel_active_conns = reg.gauge(
-        "veriprox_tunnel_active_connections",
-        "Active Cloudflare Tunnel HA edge connections",
-    )?
-    errdefer tunnel_active_conns.close()
-
-    let cert_expiry_seconds = reg.gauge(
-        "veriprox_tls_cert_expiry_seconds",
-        "Seconds remaining until earliest leaf TLS certificate expiration",
-    )?
-    errdefer cert_expiry_seconds.close()
-
+    let tarpit_active = reg.gauge("veriprox_tarpit_active", "Requests waiting for a bounded throttle delay")?
+    errdefer tarpit_active.close()
+    let process_resident_memory_bytes = reg.gauge("veriprox_process_resident_memory_bytes", "Resident memory")?
+    errdefer process_resident_memory_bytes.close()
+    let process_open_fds = reg.gauge("veriprox_process_open_fds", "Open file descriptors")?
+    errdefer process_open_fds.close()
+    let build_info = reg.gauge_vec("veriprox_build_info", "Release version", ["version"])?
+    errdefer build_info.close()
+    let http_requests_total = reg.counter_vec("veriprox_http_requests_total", "HTTP requests by protocol and outcome", ["route", "protocol", "method", "status_class"])?
+    errdefer http_requests_total.close()
+    let http_request_duration_seconds = reg.histogram_vec("veriprox_http_request_duration_seconds", "HTTP handling latency in seconds", ["route", "protocol"], buckets)?
+    errdefer http_request_duration_seconds.close()
+    let client_profiles_total = reg.counter_vec("veriprox_client_profiles_total", "Classified client profiles", ["class"])?
+    errdefer client_profiles_total.close()
+    let gate_decisions_total = reg.counter_vec("veriprox_gate_decisions_total", "Zero trust decisions", ["route", "result"])?
+    errdefer gate_decisions_total.close()
+    let gate_denials_total = reg.counter_vec("veriprox_gate_denials_total", "Gate refusals by configured gate", ["route", "gate"])?
+    errdefer gate_denials_total.close()
+    let access_jwt_verifications_total = reg.counter_vec("veriprox_access_jwt_verifications_total", "Access token outcomes", ["route", "result"])?
+    errdefer access_jwt_verifications_total.close()
+    let waf_decisions_total = reg.counter_vec("veriprox_waf_decisions_total", "WAF decisions", ["route", "action"])?
+    errdefer waf_decisions_total.close()
+    let waf_signals_total = reg.counter_vec("veriprox_waf_signals_total", "Bounded WAF signals", ["route", "category", "rule"])?
+    errdefer waf_signals_total.close()
+    let swarm_events_total = reg.counter_vec("veriprox_swarm_events_total", "Swarm enforcement events", ["route", "event"])?
+    errdefer swarm_events_total.close()
+    let swarm_decisions_total = reg.counter_vec("veriprox_swarm_decisions_total", "Swarm decisions", ["route", "action"])?
+    errdefer swarm_decisions_total.close()
+    let swarm_pressure_percent = reg.gauge_vec("veriprox_swarm_pressure_percent", "Observed error percentage in current window", ["route"])?
+    errdefer swarm_pressure_percent.close()
+    let swarm_in_flight_requests = reg.gauge_vec("veriprox_swarm_in_flight_requests", "Active protected requests", ["route"])?
+    errdefer swarm_in_flight_requests.close()
+    let upstream_healthy = reg.gauge_vec("veriprox_upstream_healthy", "Origin health", ["route", "endpoint"])?
+    errdefer upstream_healthy.close()
+    let upstream_errors_labeled_total = reg.counter_vec("veriprox_upstream_errors_labeled_total", "Origin failures", ["route", "endpoint", "kind"])?
+    errdefer upstream_errors_labeled_total.close()
+    let tls_server_cert_not_after_seconds = reg.gauge_vec("veriprox_tls_server_cert_not_after_seconds", "Server certificate expiry in Unix seconds", ["domain"])?
+    errdefer tls_server_cert_not_after_seconds.close()
+    let upstream_mtls_cert_not_after_seconds = reg.gauge_vec("veriprox_upstream_mtls_cert_not_after_seconds", "Origin certificate expiry in Unix seconds", ["route", "kind"])?
+    errdefer upstream_mtls_cert_not_after_seconds.close()
+    let upstream_mtls_probe_success = reg.gauge_vec("veriprox_upstream_mtls_probe_success", "Origin mutual TLS probe status", ["route"])?
+    errdefer upstream_mtls_probe_success.close()
+    let tunnel_ha_connections = reg.gauge_vec("veriprox_tunnel_ha_connections", "Established Cloudflare connections", ["tunnel"])?
+    errdefer tunnel_ha_connections.close()
+    let config_reloads_total = reg.counter_vec("veriprox_config_reloads_total", "Configuration changes by outcome", ["outcome"])?
+    errdefer config_reloads_total.close()
+    build_info.set([veriprox.core.version()], 1)?
+    config_generation.set(1)
     ProxyMetrics {
         registry: reg,
         requests_total,
-        request_duration_secs,
-        waf_decisions_total,
-        swarm_decisions_total,
-        client_profiles_total,
-        gate_denials_total,
-        config_reloads_total,
+        requests_forwarded_total,
+        requests_blocked_gate_total,
+        requests_blocked_waf_total,
+        requests_rejected_parse_total,
+        upstream_errors_total,
+        websocket_upgrades_total,
+        config_reloads_ok_total,
+        config_reloads_rejected_total,
+        loki_dropped_total,
+        k8s_reconcile_errors_total,
+        config_generation,
+        config_last_reload_timestamp_seconds,
         active_connections,
-        tunnel_active_conns,
-        cert_expiry_seconds,
-    }
-}
-
-pub fn ProxyMetrics.share(m: ProxyMetrics) -> ProxyMetrics {
-    ProxyMetrics {
-        registry: m.registry.share(),
-        requests_total: m.requests_total.share(),
-        request_duration_secs: m.request_duration_secs.share(),
-        waf_decisions_total: m.waf_decisions_total.share(),
-        swarm_decisions_total: m.swarm_decisions_total.share(),
-        client_profiles_total: m.client_profiles_total.share(),
-        gate_denials_total: m.gate_denials_total.share(),
-        config_reloads_total: m.config_reloads_total.share(),
-        active_connections: m.active_connections.share(),
-        tunnel_active_conns: m.tunnel_active_conns.share(),
-        cert_expiry_seconds: m.cert_expiry_seconds.share(),
+        tarpit_active,
+        process_resident_memory_bytes,
+        process_open_fds,
+        build_info,
+        http_requests_total,
+        http_request_duration_seconds,
+        client_profiles_total,
+        gate_decisions_total,
+        gate_denials_total,
+        access_jwt_verifications_total,
+        waf_decisions_total,
+        waf_signals_total,
+        swarm_events_total,
+        swarm_decisions_total,
+        swarm_pressure_percent,
+        swarm_in_flight_requests,
+        upstream_healthy,
+        upstream_errors_labeled_total,
+        tls_server_cert_not_after_seconds,
+        upstream_mtls_cert_not_after_seconds,
+        upstream_mtls_probe_success,
+        tunnel_ha_connections,
+        config_reloads_total,
     }
 }
 
@@ -128,60 +172,137 @@ pub fn ProxyMetrics.close(move m: ProxyMetrics) {
     let ProxyMetrics {
         registry,
         requests_total,
-        request_duration_secs,
-        waf_decisions_total,
-        swarm_decisions_total,
-        client_profiles_total,
-        gate_denials_total,
-        config_reloads_total,
+        requests_forwarded_total,
+        requests_blocked_gate_total,
+        requests_blocked_waf_total,
+        requests_rejected_parse_total,
+        upstream_errors_total,
+        websocket_upgrades_total,
+        config_reloads_ok_total,
+        config_reloads_rejected_total,
+        loki_dropped_total,
+        k8s_reconcile_errors_total,
+        config_generation,
+        config_last_reload_timestamp_seconds,
         active_connections,
-        tunnel_active_conns,
-        cert_expiry_seconds,
+        tarpit_active,
+        process_resident_memory_bytes,
+        process_open_fds,
+        build_info,
+        http_requests_total,
+        http_request_duration_seconds,
+        client_profiles_total,
+        gate_decisions_total,
+        gate_denials_total,
+        access_jwt_verifications_total,
+        waf_decisions_total,
+        waf_signals_total,
+        swarm_events_total,
+        swarm_decisions_total,
+        swarm_pressure_percent,
+        swarm_in_flight_requests,
+        upstream_healthy,
+        upstream_errors_labeled_total,
+        tls_server_cert_not_after_seconds,
+        upstream_mtls_cert_not_after_seconds,
+        upstream_mtls_probe_success,
+        tunnel_ha_connections,
+        config_reloads_total,
     } = m
-    cert_expiry_seconds.close()
-    tunnel_active_conns.close()
-    active_connections.close()
     config_reloads_total.close()
-    gate_denials_total.close()
-    client_profiles_total.close()
+    tunnel_ha_connections.close()
+    upstream_mtls_probe_success.close()
+    upstream_mtls_cert_not_after_seconds.close()
+    tls_server_cert_not_after_seconds.close()
+    upstream_errors_labeled_total.close()
+    upstream_healthy.close()
+    swarm_in_flight_requests.close()
+    swarm_pressure_percent.close()
     swarm_decisions_total.close()
+    swarm_events_total.close()
+    waf_signals_total.close()
     waf_decisions_total.close()
-    request_duration_secs.close()
+    access_jwt_verifications_total.close()
+    gate_denials_total.close()
+    gate_decisions_total.close()
+    client_profiles_total.close()
+    http_request_duration_seconds.close()
+    http_requests_total.close()
+    build_info.close()
+    process_open_fds.close()
+    process_resident_memory_bytes.close()
+    tarpit_active.close()
+    active_connections.close()
+    config_last_reload_timestamp_seconds.close()
+    config_generation.close()
+    k8s_reconcile_errors_total.close()
+    loki_dropped_total.close()
+    config_reloads_rejected_total.close()
+    config_reloads_ok_total.close()
+    websocket_upgrades_total.close()
+    upstream_errors_total.close()
+    requests_rejected_parse_total.close()
+    requests_blocked_waf_total.close()
+    requests_blocked_gate_total.close()
+    requests_forwarded_total.close()
     requests_total.close()
     registry.close()
 }
 
-/// Record bounded-cardinality telemetry for one completed request.
+priv fn method_label(method: str) -> str {
+    match method {
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "PROPFIND" | "CONNECT" => method.clone()
+        _ => "OTHER"
+    }
+}
+
 pub fn ProxyMetrics.record_request(
-    m: ProxyMetrics,
-    route_id: str,
-    method: str,
-    status: u16,
-    latency_us: u64,
-    client_class: str,
-    waf_action: str,
-    swarm_action: str,
+    m: ProxyMetrics, route: str, method: str, status: u16, latency_us: u64,
+    profile: str, waf: str, swarm: str,
 ) {
-    let status_cls = status_class(status)
-    let _ = try m.requests_total.inc([route_id.clone(), method.clone(), status_cls])
-    let secs = latency_us.to_f64() / 1_000_000.0
-    let _ = try m.request_duration_secs.observe([route_id.clone()], secs)
-    let _ = try m.client_profiles_total.inc([client_class.clone()])
-    let _ = try m.waf_decisions_total.inc([route_id.clone(), waf_action.clone()])
-    let _ = try m.swarm_decisions_total.inc([route_id.clone(), swarm_action.clone()])
+    m.record_http(route, "http1", method, status, latency_us, profile, waf, swarm)
 }
 
-pub fn ProxyMetrics.record_gate_denial(m: ProxyMetrics, route_id: str, gate: str) {
-    let _ = try m.gate_denials_total.inc([route_id.clone(), gate.clone()])
+pub fn ProxyMetrics.record_http(
+    m: ProxyMetrics, route: str, protocol: str, method: str, status: u16, latency_us: u64,
+    profile: str, waf: str, swarm: str,
+) {
+    m.requests_total.inc()
+    let _ = try m.http_requests_total.inc([route.clone(), protocol.clone(), method_label(method), status_class(status)])
+    let _ = try m.http_request_duration_seconds.observe([route.clone(), protocol.clone()], latency_us.to_f64() / 1_000_000.0)
+    let _ = try m.client_profiles_total.inc([profile.clone()])
+    let _ = try m.waf_decisions_total.inc([route.clone(), waf.clone()])
+    let _ = try m.swarm_decisions_total.inc([route.clone(), swarm.clone()])
+    if waf == "block" || waf == "abort" || waf == "throttle" { m.requests_blocked_waf_total.inc() }
+    if swarm != "allow" {
+        let event = if swarm == "abort" { "swarm_trap_path_abort" } else { swarm.clone() }
+        let _ = try m.swarm_events_total.inc([route.clone(), event])
+    }
 }
 
-pub fn ProxyMetrics.record_reload(m: ProxyMetrics, ok: bool) {
-    let outcome = if ok { "ok" } else { "rollback" }
+pub fn ProxyMetrics.reloaded(m: ProxyMetrics, ok: bool, generation: u64) needs { std.sys.Clock } {
+    if ok {
+        m.config_reloads_ok_total.inc()
+        m.config_generation.set(generation.to_i64())
+        m.config_last_reload_timestamp_seconds.set(std.sys.Clock.wall().ns / 1000000000)
+    } else { m.config_reloads_rejected_total.inc() }
+    let outcome = if ok { "ok" } else { "rejected" }
     let _ = try m.config_reloads_total.inc([outcome])
 }
 
-/// Render peer-CIDR-gated Prometheus `0.0.4` or OpenMetrics `1.0.0` exposition.
-/// Uses `CompiledRouter.is_metrics_peer_allowed` (`trie.IpTable` O(1) CIDR lookup).
+pub fn ProxyMetrics.collect_process(m: ProxyMetrics) needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("/proc/self/status") catch { _ => return }
+    for line in stat.lines() {
+        if line.starts_with("VmRSS:") {
+            let parts = line[6..].trim().split(" ")
+            let kb = std.num.parse_u64(parts[0]) catch { _ => continue }
+            m.process_resident_memory_bytes.set((kb * 1024).to_i64())
+        }
+    }
+    let fds = std.sys.Fs.list("/proc/self/fd") catch { _ => return }
+    m.process_open_fds.set(fds.len().to_i64())
+}
+
 pub fn render_metrics_response(
     router: veriprox.core.CompiledRouter,
     m: ProxyMetrics,

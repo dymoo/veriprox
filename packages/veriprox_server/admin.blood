@@ -21,6 +21,7 @@ pub struct AdminReloadResult {
 /// Partial runtime patch applied atomically by `PATCH /config` (ideal for AI agents
 /// tuning WAF thresholds or logging live without rewriting the entire config).
 @derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct AdminConfigPatch {
     pub waf_enabled: Option<bool> = .None
     pub waf_default_action: Option<str> = .None

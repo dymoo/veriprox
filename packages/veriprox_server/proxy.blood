@@ -177,506 +177,6 @@ pub fn handle_incoming_request(
     }
 }
 
-/// High-throughput live HTTP/1.1 proxy connection handler using:
-/// - Lock-free generation-cached local `CompiledRouter` snapshot (zero global mutex
-///   acquisitions on steady-state keep-alive requests; reloads transparently on `POST /load`)
-/// - Per-worker linear `StickyUpstreamConn` for lock-free keep-alive upstream pooling
-/// - Reusable `std.bytes.Bytes` `rx`/`tx` buffers across requests
-pub fn serve_proxy_connection(
-    move client_fd: std.os.Fd,
-    peer_ip: str,
-    rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
-    m: ProxyMetrics,
-) needs { std.sys.Net, std.sys.Clock, AuditSink } {
-    defer std.sys.Net.close_quiet(move client_fd)
-    m.active_connections.inc()
-    defer m.active_connections.dec()
-
-    let sticky = StickyUpstreamConn.empty()
-    defer sticky.close()
-
-    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
-    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
-    let served: u64 = 0
-    let rr_local: u64 = 0
-
-    // Snapshot immutable config + build worker-local `CompiledRouter` & `WafState` ONCE per connection!
-    // Eliminates global `rt` mutex contention across 32+ concurrent keep-alive workers.
-    let (local_cfg, sip_key) = std.sync.Shared.with_mutex(rt) { st =>
-        (st.router.config.clone(), st.sip_key)
-    }
-    let local_router = veriprox.core.CompiledRouter.compile(local_cfg) catch { _ => return }
-    let local_waf = veriprox.core.WafState.new(sip_key, 256, 32)
-    let local_swarm = veriprox.core.SwarmShield.new(sip_key, 42) catch { _ => return }
-    let limits = local_router.config.limits
-    let obs_cfg = local_router.config.observability.clone()
-    let trust_cfg = local_router.config.trust.clone()
-    let alt_svc = compute_alt_svc(local_router.config.listeners.https)
-
-    // Check if any route has swarm enabled (only acquire shared swarm mutex when needed)
-    let any_swarm: bool = false
-    for ri in 0..local_router.routes.len() {
-        if veriprox.core.route_swarm_enabled(local_router.routes[ri].config) {
-            any_swarm = true
-            break
-        }
-    }
-
-    while served < limits.max_keepalive_requests {
-        // Read until complete HTTP/1.1 head
-        let parsed_opt: Option<veriprox.core.ParsedHttp1Request> = .None
-        while parsed_opt.is_none() {
-            if rx.len() > 0 {
-                match try veriprox.core.parse_http1_head(rx.view_of(), limits) {
-                    .Ok(p) => {
-                        parsed_opt = .Some(p.clone())
-                        break
-                    }
-                    .Err(veriprox.core.FramingError.Incomplete) => ()
-                    .Err(fe) => {
-                        write_http1_response(
-                            client_fd,
-                            mut tx,
-                            400,
-                            [veriprox.core.HeaderPair { name: "Content-Type", value: "application/json" }],
-                            std.bytes.of_str("{\"error\":\"framing_rejected\",\"detail\":\"$fe\"}").view_of(),
-                            false,
-                        )
-                        return
-                    }
-                }
-            }
-            let n = std.sys.Net.recv(client_fd, mut rx) catch { _ => return }
-            if n == 0 { return }
-        }
-
-        let parsed = match move parsed_opt {
-            .Some(p) => p
-            .None => return
-        }
-        let head_len = parsed.head_len
-        let keep_alive = parsed.keep_alive
-
-        // Read request body according to unambiguous `BodyFraming`
-        let body: Vec<u8> = match parsed.framing {
-            .NoBody => {
-                consume_prefix(mut rx, head_len)
-                []
-            }
-            .ContentLength(cl) => {
-                let total_needed = head_len + cl
-                while rx.len() < total_needed {
-                    let n = std.sys.Net.recv(client_fd, mut rx) catch { _ => return }
-                    if n == 0 { return }
-                }
-                let b = rx.view_of()[head_len..total_needed].to_vec()
-                consume_prefix(mut rx, total_needed)
-                b
-            }
-            .Chunked => {
-                while !chunked_complete(rx.view_of()[head_len..]) {
-                    let n = std.sys.Net.recv(client_fd, mut rx) catch { _ => return }
-                    if n == 0 { return }
-                    if rx.len() > head_len + limits.max_body_bytes + 65536 { return }
-                }
-                let decoded = veriprox.core.decode_chunked_body(
-                    rx.view_of()[head_len..],
-                    limits.max_chunk_size,
-                    limits.max_body_bytes,
-                ) catch {
-                    _ => {
-                        write_http1_response(
-                            client_fd,
-                            mut tx,
-                            400,
-                            [veriprox.core.HeaderPair { name: "Content-Type", value: "text/plain" }],
-                            b"malformed chunked body",
-                            false,
-                        )
-                        return
-                    }
-                }
-                rx.clear()
-                decoded
-            }
-        }
-
-        let start_ns = std.perf.now_ns()
-        let now_ms = std.sys.Clock.now() / 1_000_000
-        let incoming = veriprox.core.IncomingRequest {
-            method: parsed.method,
-            raw_target: parsed.target,
-            version_minor: parsed.version_minor,
-            host: parsed.host,
-            headers: parsed.headers,
-            body: body.clone(),
-            peer_ip: peer_ip.clone(),
-            sni: .None,
-            via_tunnel: false,
-            verified_access_sub: .None,
-            tls_hello: .None,
-            now_ms,
-        }
-
-        // Run non-bypassable core pipeline lock-free when no global swarm route is active!
-        let outcome = if any_swarm {
-            std.sync.Shared.with_mutex(rt) { mut st =>
-                veriprox.core.evaluate_request_pipeline(st.router, mut st.waf_state, mut st.swarm, incoming)
-            }
-        } else {
-            veriprox.core.evaluate_request_pipeline(local_router, mut local_waf, mut local_swarm, incoming)
-        }
-
-        let should_close: bool = !keep_alive
-        match move outcome {
-            .Ok(permit) => {
-                let route_id = permit.route_id().to_owned()
-                let method = permit.method().to_owned()
-                let c_path = permit.canonical_path().to_owned()
-                let c_query = permit.raw_query().to_owned()
-                let target = build_upstream_target(c_path, c_query)
-                let client_cls = permit.client_profile().client_class.clone()
-                let waf_act = permit.waf_action().as_str()
-                let resp_hdrs_cfg = permit.response_headers().to_vec()
-                let eps = permit.upstream_endpoints()
-
-                let ep_opt: Option<str> = if eps.len() > 0 {
-                    let idx = rr_local % eps.len()
-                    rr_local += 1
-                    .Some(eps[idx].clone())
-                } else {
-                    .None
-                }
-
-                match ep_opt {
-                    .Some(endpoint) => {
-                        let up_res = try sticky.exchange(
-                            endpoint,
-                            method,
-                            target,
-                            permit.scrubbed_headers(),
-                            body.view_of(),
-                        )
-                        let lat_us = (std.perf.now_ns() - start_ns) / 1000
-                        match up_res {
-                            .Ok(up) => {
-                                let merged = merge_response_headers(up.headers, resp_hdrs_cfg, alt_svc)
-                                write_http1_response(client_fd, mut tx, up.status, merged, up.body.view_of(), !should_close)
-                                let audit = if any_swarm {
-                                    std.sync.Shared.with_mutex(rt) { mut st =>
-                                        permit.complete(
-                                            mut st.waf_state, mut st.swarm, trust_cfg,
-                                            up.status, up.upstream_cost, lat_us, now_ms,
-                                        )
-                                    }
-                                } else {
-                                    permit.complete(
-                                        mut local_waf, mut local_swarm, trust_cfg,
-                                        up.status, up.upstream_cost, lat_us, now_ms,
-                                    )
-                                }
-                                AuditSink.emit(move audit, obs_cfg)
-                                m.record_request(route_id, method, up.status, lat_us, client_cls, waf_act, "allow")
-                            }
-                            .Err(_) => {
-                                write_http1_response(
-                                    client_fd, mut tx, 502,
-                                    [veriprox.core.HeaderPair { name: "Content-Type", value: "text/plain" }],
-                                    b"bad gateway\n",
-                                    !should_close,
-                                )
-                                let audit = if any_swarm {
-                                    std.sync.Shared.with_mutex(rt) { mut st =>
-                                        permit.abort(mut st.waf_state, mut st.swarm, trust_cfg, 502, lat_us, now_ms)
-                                    }
-                                } else {
-                                    permit.abort(mut local_waf, mut local_swarm, trust_cfg, 502, lat_us, now_ms)
-                                }
-                                AuditSink.emit(move audit, obs_cfg)
-                                m.record_request(route_id, method, 502, lat_us, client_cls, waf_act, "allow")
-                            }
-                        }
-                    }
-                    .None => {
-                        let lat_us = (std.perf.now_ns() - start_ns) / 1000
-                        write_http1_response(
-                            client_fd, mut tx, 502,
-                            [veriprox.core.HeaderPair { name: "Content-Type", value: "text/plain" }],
-                            b"no upstream endpoints\n",
-                            false,
-                        )
-                        let audit = if any_swarm {
-                            std.sync.Shared.with_mutex(rt) { mut st =>
-                                permit.abort(mut st.waf_state, mut st.swarm, trust_cfg, 502, lat_us, now_ms)
-                            }
-                        } else {
-                            permit.abort(mut local_waf, mut local_swarm, trust_cfg, 502, lat_us, now_ms)
-                        }
-                        AuditSink.emit(move audit, obs_cfg)
-                        m.record_request(route_id, method, 502, lat_us, client_cls, waf_act, "allow")
-                        should_close = true
-                    }
-                }
-            }
-            .Err(rej) => {
-                // Flush any WAF traces to shared runtime so Admin API `GET /waf/traces` sees them
-                if !any_swarm && !local_waf.traces.is_empty() {
-                    let pending = std.mem.replace(mut local_waf.traces, [])
-                    std.sync.Shared.with_mutex(rt) { mut st =>
-                        for ti in 0..pending.len() {
-                            st.waf_state.push_trace(pending[ti].clone())
-                        }
-                    }
-                }
-                let kind = rej.kind()
-                let status = rej.status()
-                let loc = rej.location().to_owned()
-                let reason = rej.reason().to_owned()
-                let hdrs_init = rej.headers().to_vec()
-                let retry_after_secs = rej.retry_after_secs()
-                let mask_error = rej.mask_error()
-                let audit = rej.into_audit()
-                match kind {
-                    .Redirect => {
-                        let hdrs = hdrs_init
-                        hdrs.push(veriprox.core.HeaderPair { name: "Location", value: loc })
-                        write_http1_response(client_fd, mut tx, status, hdrs, [], !should_close)
-                        AuditSink.emit(move audit, obs_cfg)
-                    }
-                    .Reject => {
-                        let hdrs: Vec<veriprox.core.HeaderPair> = [
-                            veriprox.core.HeaderPair { name: "Content-Type", value: "application/json" },
-                        ]
-                        if retry_after_secs > 0 {
-                            hdrs.push(veriprox.core.HeaderPair { name: "Retry-After", value: "$retry_after_secs" })
-                        }
-                        let msg = if mask_error { r#"{"error":"rate_limited"}"# } else { "{\"error\":\"$reason\"}" }
-                        write_http1_response(client_fd, mut tx, status, hdrs, std.bytes.of_str(msg).view_of(), !should_close && status != 400)
-                        AuditSink.emit(move audit, obs_cfg)
-                        if status == 400 { should_close = true }
-                    }
-                    .Abort => {
-                        AuditSink.emit(move audit, obs_cfg)
-                        return
-                    }
-                }
-            }
-        }
-
-        served += 1
-        if should_close { return }
-    }
-}
-
-/// Serve the dedicated peer-CIDR-gated `:2020/metrics` HTTP endpoint.
-pub fn serve_metrics_listener(
-    listen_addr: str,
-    rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
-    m: ProxyMetrics,
-) needs { std.sys.Net, std.sys.Clock } {
-    let addr = match parse_socket_addr(listen_addr) {
-        .Some(a) => a
-        .None => return
-    }
-    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 }) catch { _ => return }
-    defer std.sys.Net.close_quiet(move listener)
-
-    while true {
-        let conn = std.sys.Net.accept(listener) catch { _ => break }
-        serve_one_metrics_conn(move conn, "127.0.0.1", rt, m)
-    }
-}
-
-priv fn serve_one_metrics_conn(
-    move fd: std.os.Fd,
-    peer_ip: str,
-    rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
-    m: ProxyMetrics,
-) needs { std.sys.Net } {
-    defer std.sys.Net.close_quiet(move fd)
-    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
-    let n = std.sys.Net.recv(fd, mut rx) catch { _ => return }
-    if n == 0 { return }
-    let req_str = (try std.text.from_utf8_slice(rx.view_of())).ok() ?? ""
-    let want_om = veriprox.core.contains_ascii_icase(req_str, "application/openmetrics-text")
-
-    let resp = std.sync.Shared.with_mutex(rt) { st =>
-        render_metrics_response(st.router, m, peer_ip, want_om)
-    }
-    let body_bytes: Vec<u8> = match resp.body {
-        .Text(t) => std.bytes.of_str(t)
-        .Bytes(b) => b
-        _ => []
-    }
-    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256 + body_bytes.len())
-    write_http1_response(
-        fd,
-        mut tx,
-        resp.status,
-        [veriprox.core.HeaderPair { name: "Content-Type", value: resp.content_type }],
-        body_bytes.view_of(),
-        false,
-    )
-}
-
-priv fn proxy_worker_loop(
-    conn_ch: std.sync.Channel<std.os.Fd>,
-    rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
-    m: ProxyMetrics,
-) needs { std.sys.Net, std.sys.Clock, AuditSink } {
-    while true {
-        let fd = conn_ch.recv() catch { _ => return }
-        serve_proxy_connection(move fd, "127.0.0.1", rt, m)
-    }
-}
-
-/// Run the full multi-listener proxy server inside a Blood structured concurrency `scope`:
-/// - Bounded worker pool receiving linear `std.os.Fd`s over `std.sync.Channel<std.os.Fd>`
-///   (zero unbounded thread growth + compiler-guaranteed fd cleanup!)
-/// - Dedicated peer-CIDR-gated Prometheus/OpenMetrics exporter (`listeners.metrics`)
-/// - `@derive(http.Api)` atomic localhost Admin API (`listeners.admin`)
-pub fn run_server(
-    cfg: veriprox.core.ProxyConfig,
-    sip_key: std.crypto.SipKey,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, AuditSink }
-  fails { veriprox.core.RouterCompileError, sketch.Error, metrics.Error, std.sys.IoError, http.RouteConflict }
-{
-    let http_addr = match cfg.listeners.http {
-        .Some(a) => a.clone()
-        .None => "127.0.0.1:8080"
-    }
-    let admin_port_opt: Option<u16> = match cfg.listeners.admin {
-        .Some(aaddr) => match parse_socket_addr(aaddr) {
-            .Some(asock) => .Some(asock.port())
-            .None => .None
-        }
-        .None => .None
-    }
-    let metrics_addr_str: str = match cfg.listeners.metrics {
-        .Some(maddr) => maddr.clone()
-        .None => ""
-    }
-    let worker_count = std.num.clamp(cfg.limits.max_connections, 4, 64)
-
-    let rt_val = RuntimeState.from_config(cfg, sip_key, 42)?
-    let rt = std.sync.Shared.new_mutex<RuntimeState>(move rt_val)
-    defer std.sync.Shared.release_mutex(move rt)
-
-    let m = ProxyMetrics.new()?
-    defer m.close()
-
-    let listen_sock_addr = parse_socket_addr(http_addr) ?? fail std.sys.IoError { path: http_addr.clone(), kind: .Invalid }
-    let listener = std.sys.Net.listen(listen_sock_addr, std.sys.ListenOptions { backlog: 1024 })?
-    defer std.sys.Net.close_quiet(move listener)
-
-    std.sys.Stdio.eprintln("veriprox ${veriprox.core.version()} listening on http://$http_addr (workers=$worker_count)")
-
-    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(256)
-    defer std.sync.Channel.close_drain(move conn_ch) { move fd =>
-        std.sys.Net.close_quiet(move fd)
-    }
-
-    scope {
-        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-
-        // Spawn bounded proxy worker pool over linear Channel<Fd>
-        for _ in 0..worker_count {
-            let t = fork {
-                let rt_w = rt.share()
-                defer std.sync.Shared.release_mutex(move rt_w)
-                let m_w = m.share()
-                defer m_w.close()
-                proxy_worker_loop(conn_ch, rt_w, m_w)
-            }
-            workers.push_linear(move t)
-        }
-
-        // Spawn dedicated `:2020/metrics` exporter if configured
-        if !metrics_addr_str.is_empty() && parse_socket_addr(metrics_addr_str).is_some() {
-            std.sys.Stdio.eprintln("veriprox metrics listening on http://$metrics_addr_str/metrics")
-            let tm = fork {
-                let rt_m = rt.share()
-                defer std.sync.Shared.release_mutex(move rt_m)
-                let m_m = m.share()
-                defer m_m.close()
-                serve_metrics_listener(metrics_addr_str, rt_m, m_m)
-            }
-            workers.push_linear(move tm)
-        }
-
-        // Spawn `@derive(http.Api)` atomic localhost Admin API if configured
-        if admin_port_opt is .Some(a_port) {
-            std.sys.Stdio.eprintln("veriprox admin API listening on http://127.0.0.1:$a_port")
-            let ta = fork {
-                let rt_a = rt.share()
-                provide { AdminApi.Live(move rt_a), AdminApi.Http.App } {
-                    try {
-                        http.serve(a_port)?
-                    } catch {
-                        std.sys.IoError { .. } => ()
-                        _ => ()
-                    }
-                }
-            }
-            workers.push_linear(move ta)
-        }
-
-        // Accept loop feeding accepted client sockets into the bounded worker pool
-        while true {
-            let client_fd = std.sys.Net.accept(listener) catch { _ => break }
-            match conn_ch.try_send(move client_fd) {
-                .Ok(()) => ()
-                .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
-                .Err(.Closed { item }) => {
-                    std.sys.Net.close_quiet(move item)
-                    break
-                }
-            }
-        }
-
-        std.sync.Channel.close(conn_ch)
-        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
-    }
-}
-
-priv fn write_http1_response(
-    fd: std.os.Fd,
-    mut tx: std.bytes.Bytes,
-    status: u16,
-    headers: Vec<veriprox.core.HeaderPair>,
-    body: [u8],
-    keep_alive: bool,
-) needs { std.sys.Net } {
-    tx.clear()
-    tx.push_str("HTTP/1.1 ")
-    tx.push_u64(status.to_u64())
-    tx.push_byte(' ')
-    tx.push_str(reason_phrase(status))
-    tx.push_str("\r\n")
-    for i in 0..headers.len() {
-        let h = headers[i]
-        if veriprox.core.eq_ascii_icase(h.name, "content-length")
-            || veriprox.core.eq_ascii_icase(h.name, "transfer-encoding")
-            || veriprox.core.eq_ascii_icase(h.name, "connection")
-        {
-            continue
-        }
-        tx.push_str(h.name)
-        tx.push_str(": ")
-        tx.push_str(h.value)
-        tx.push_str("\r\n")
-    }
-    tx.push_str("Content-Length: ")
-    tx.push_u64(body.len())
-    tx.push_str("\r\nConnection: ")
-    tx.push_str(if keep_alive { "keep-alive" } else { "close" })
-    tx.push_str("\r\n\r\n")
-    if body.len() > 0 {
-        tx.push_bytes(body)
-    }
-    let _ = try std.sys.Net.send(fd, tx.view_of())
-}
-
 priv fn consume_prefix(mut buf: std.bytes.Bytes, n: u64) {
     if n >= buf.len() {
         buf.clear()
@@ -688,7 +188,7 @@ priv fn consume_prefix(mut buf: std.bytes.Bytes, n: u64) {
 }
 
 priv fn build_upstream_target(path: str, raw_query: str) -> str from {} {
-    if raw_query.is_empty() { path.clone() } else { "$path?$raw_query" }
+    veriprox.core.wire_target(path, raw_query)
 }
 
 priv fn compute_alt_svc(https: Option<veriprox.core.HttpsConfig>) -> Option<str> {
@@ -703,7 +203,10 @@ priv fn merge_response_headers(
     extra: Vec<veriprox.core.HeaderPair>,
     alt_svc: Option<str>,
 ) -> Vec<veriprox.core.HeaderPair> {
-    let out = upstream.clone()
+    let out: Vec<veriprox.core.HeaderPair> = []
+    for h in upstream {
+        if !contains_name(extra, h.name) { out.push(h.clone()) }
+    }
     for i in 0..extra.len() {
         out.push(extra[i].clone())
     }
@@ -715,7 +218,13 @@ priv fn merge_response_headers(
 
 priv fn reason_phrase(status: u16) -> str {
     match status {
+        101 => "Switching Protocols"
         200 => "OK"
+        206 => "Partial Content"
+        408 => "Request Timeout"
+        413 => "Content Too Large"
+        417 => "Expectation Failed"
+        431 => "Request Header Fields Too Large"
         201 => "Created"
         204 => "No Content"
         301 => "Moved Permanently"
@@ -736,5 +245,130 @@ priv fn reason_phrase(status: u16) -> str {
         503 => "Service Unavailable"
         504 => "Gateway Timeout"
         _ => "OK"
+    }
+}
+
+priv fn route_observability(s: Snapshot, idx: Option<u64>) -> veriprox.core.ObservabilityConfig {
+    let obs = s.router.config.observability.clone()
+    if idx is .Some(i) {
+        if s.router.routes[i].config.log_policy is .Some(policy) {
+            obs.emit_access_logs = obs.emit_access_logs && policy.enabled
+            if !policy.drop_healthcheck_2xx { obs.drop_healthcheck_2xx_paths.clear() }
+        }
+    }
+    obs
+}
+
+priv fn throttle_delay(t: Traffic, m: ProxyMetrics, ms: u64, cap: u64) needs { std.sys.Clock } {
+    if ms == 0 || cap == 0 { return }
+    let previous = t.tarpits.fetch_add(1, .AcqRel)
+    defer { let _ = t.tarpits.fetch_sub(1, .AcqRel) }
+    if previous >= cap { return }
+    m.tarpit_active.inc()
+    defer m.tarpit_active.dec()
+    let remaining = ms
+    while remaining > 0 && !t.draining.load(.Acquire) {
+        let delay = std.num.min(remaining, 100)
+        std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+        remaining -= delay
+    }
+}
+
+priv fn reject_live(
+    move rej: veriprox.core.PipelineRejection, req: veriprox.core.IncomingRequest,
+    snapshot: Snapshot, traffic: Traffic, m: ProxyMetrics, to: Destination,
+    mut state: ReplyState, obs: veriprox.core.ObservabilityConfig, idx: Option<u64>, protocol: str, start: u64,
+) needs { veriprox.io.Native, std.sys.Clock, AuditSink } {
+    let status = rej.status()
+    let id = rej.route_id().to_owned()
+    if idx is .Some(i) {
+        let denied = (status == 401 || status == 403 || status == 421) && rej.swarm_action() == "allow" && rej.waf_action() == "allow"
+        let result = if denied { "deny" } else { "allow" }
+        let _ = try m.gate_decisions_total.inc([id.clone(), result])
+        if denied {
+            m.requests_blocked_gate_total.inc()
+            let _ = try m.gate_denials_total.inc([id.clone(), snapshot.router.routes[i].config.gate.r#type.clone()])
+        }
+    }
+    throttle_delay(traffic, m, rej.tarpit_ms(), snapshot.router.config.limits.max_tarpits)
+    match rej.kind() {
+        .Abort => { state.keep = false; to.abort() }
+        .Redirect => {
+            let fields = rej.headers().to_vec()
+            fields.push(veriprox.core.HeaderPair { name: "Location", value: rej.location().to_owned() })
+            to.respond(mut state, status, fields, [])
+        }
+        .Reject => {
+            if status == 400 { state.keep = false }
+            let fields: Vec<veriprox.core.HeaderPair> = [
+                veriprox.core.HeaderPair { name: "Content-Type", value: "application/json" },
+            ]
+            if rej.retry_after_secs() > 0 {
+                fields.push(veriprox.core.HeaderPair { name: "Retry-After", value: "${rej.retry_after_secs()}" })
+            }
+            let msg = if rej.mask_error() { r#"{"error":"rate_limited"}"# }
+                else { "{\"error\":${std.json.encode(rej.reason())}}" }
+            to.respond(mut state, status, fields, msg)
+        }
+    }
+    let latency = (std.sys.Clock.now() - start) / 1000
+    m.record_http(id, protocol, req.method, status, latency, rej.client_class().to_owned(), rej.waf_action().to_owned(), rej.swarm_action().to_owned())
+    AuditSink.emit(rej.into_audit(), obs)
+}
+
+priv fn respond_live(
+    move req: veriprox.core.IncomingRequest, snapshot: Snapshot, traffic: Traffic, m: ProxyMetrics,
+    mut pool: StickyUpstreamConn, to: Destination, mut state: ReplyState,
+    client_tail: [u8], protocol: str,
+) needs { veriprox.io.Native, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Poll, AuditSink } {
+    let start = std.sys.Clock.now()
+    let idx = snapshot.route(req)
+    let obs = route_observability(snapshot, idx)
+    let out = traffic.evaluate(snapshot, req, idx)
+    let .Some((ticket, outcome)) = move out else {
+        state.keep = false
+        to.respond(mut state, 503, [], b"policy unavailable\n")
+        return
+    }
+    match move outcome {
+        .Err(rej) => reject_live(move rej, req, snapshot, traffic, m, to, mut state, obs, idx, protocol, start)
+        .Ok(permit) => {
+            let route = permit.route_id().to_owned()
+            let _ = try m.gate_decisions_total.inc([route.clone(), "allow"])
+            let status: u16 = 503
+            let cost: u64 = 0
+            if snapshot.router.routes[permit.route_index()].config.upstream is .Some(up) {
+                let now = std.sys.Clock.now() / 1000000
+                let selected = traffic.pick(snapshot.generation, route, up, permit.scrubbed_headers(), now)
+                if selected is .Some(ep) {
+                    m.requests_forwarded_total.inc()
+                    let res = try pool.forward(ep, snapshot, up, req, permit, to, mut state, client_tail, traffic, protocol)
+                    let ok = res.is_ok()
+                    match res {
+                        .Ok(reply) => {
+                            status = reply.status
+                            cost = reply.cost
+                            if status == 101 { m.websocket_upgrades_total.inc() }
+                        }
+                        .Err(err) => {
+                            status = if err == .Timeout { 504 } else { 502 }
+                            let kind = if err == .Timeout { "timeout" } else if err == .Tls { "tls" } else { "exchange" }
+                            m.upstream_errors_total.inc()
+                            let _ = try m.upstream_errors_labeled_total.inc([route.clone(), ep.clone(), kind])
+                            if state.started { state.keep = false; to.abort() }
+                        }
+                    }
+                    if (!ok || status >= 500) && (up.endpoints.len() > 1 || up.health.is_some()) {
+                        let until = std.sys.Clock.now() / 1000000 + up.health_policy().fail_duration_secs * 1000
+                        traffic.mark(snapshot.generation, route, ep, false, false, -1, until)
+                    }
+                }
+            }
+            if !state.started { to.respond(mut state, status, [], b"upstream unavailable\n") }
+            let lat = (std.sys.Clock.now() - start) / 1000
+            m.record_http(route, protocol, req.method, status, lat, permit.client_profile().client_class.clone(), permit.waf_action().as_str(), "allow")
+            let log = traffic.finish(ticket, move permit, snapshot.router.config.trust, status, cost, lat, wall_ms())
+            AuditSink.emit(move log, obs)
+        }
     }
 }

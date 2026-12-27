@@ -1,0 +1,189 @@
+namespace veriprox.server
+
+/// HTTP/2 and HTTP/3 reactors own their codecs. Origin workers return
+/// bounded messages addressed by both connection and stream.
+@derive(Copy, Eq, Hash, Show)
+pub struct StreamKey {
+    pub connection: u64
+    pub stream: u64
+}
+
+pub enum Reply {
+    Head { status: u16, fields: Vec<veriprox.core.HeaderPair> }
+    Data(Vec<u8>)
+    End
+    Reset
+}
+
+pub struct Frame {
+    pub key: StreamKey
+    pub reply: Reply
+}
+
+pub linear enum Destination {
+    Direct(veriprox.io.Stream)
+    Framed { key: StreamKey, sink: std.sync.Sink<Frame> }
+}
+
+priv fn client_stream(to: Destination) -> Option<view veriprox.io.Stream> {
+    let .Direct(s) = to else { return .None }
+    .Some(s)
+}
+
+pub fn Destination.close(move to: Destination) needs { veriprox.io.Native, std.sys.Net } {
+    match move to {
+        .Direct(s) => s.close()
+        .Framed { sink, .. } => sink.release()
+    }
+}
+
+@derive(Copy)
+pub struct ReplyState {
+    pub keep: bool = false
+    pub started: bool = false
+    pub chunked: bool = false
+    pub no_body: bool = false
+    pub upgraded: bool = false
+    pub timeout_ms: u64 = 30000
+}
+
+priv fn queue_reply(sink: std.sync.Sink<Frame>, key: StreamKey, move reply: Reply) fails { veriprox.io.Error } {
+    if sink.send(Frame { key, reply }).is_err() { fail veriprox.io.Error.Closed }
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    out.push_str(": ")
+    out.push_str(value)
+    out.push_str("\r\n")
+}
+
+priv fn push_size(mut out: std.bytes.Bytes, n: u64) {
+    let digits = "0123456789abcdef"
+    let shift: u64 = 60
+    while shift > 0 && (n >> shift) == 0 { shift -= 4 }
+    loop {
+        out.push_byte(digits.byte((n >> shift) & 15))
+        if shift == 0 { break }
+        shift -= 4
+    }
+}
+
+pub fn Destination.head(
+    to: Destination, mut state: ReplyState, status: u16, fields: [veriprox.core.HeaderPair],
+    length: Option<u64>, upgrade: bool,
+) needs { veriprox.io.Native } fails { veriprox.io.Error } {
+    if state.started { fail .Write }
+    state.started = true
+    state.no_body = state.no_body || status == 204 || status == 304 || status < 200
+    state.upgraded = upgrade
+    let size = if status == 204 || status < 200 { Option<u64>.None } else { length }
+    match to {
+        .Direct(s) => {
+            let tx = std.bytes.Bytes.with_capacity(512)
+            tx.push_str("HTTP/1.1 $status ${reason_phrase(status)}\r\n")
+            for h in fields { push_header(mut tx, h.name, h.value) }
+            if upgrade {
+                tx.push_str("Connection: Upgrade\r\nUpgrade: websocket\r\n")
+                state.keep = false
+            } else {
+                if size is .Some(n) {
+                    tx.push_str("Content-Length: $n\r\n")
+                } else if !state.no_body && state.keep {
+                    tx.push_str("Transfer-Encoding: chunked\r\n")
+                    state.chunked = true
+                }
+                tx.push_str(if state.keep { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" })
+            }
+            tx.push_str("\r\n")
+            s.write(tx.view_of(), state.timeout_ms)?
+        }
+        .Framed { key, sink } => {
+            if upgrade { fail .Write }
+            let headers = fields.to_vec()
+            if size is .Some(n) {
+                headers.push(veriprox.core.HeaderPair { name: "content-length", value: "$n" })
+            }
+            queue_reply(sink, key, .Head { status, fields: headers })?
+        }
+    }
+}
+
+pub fn Destination.data(to: Destination, state: ReplyState, bytes: [u8])
+    needs { veriprox.io.Native } fails { veriprox.io.Error }
+{
+    if state.no_body || bytes.len() == 0 { return }
+    match to {
+        .Direct(s) => {
+            if state.chunked {
+                let tx = std.bytes.Bytes.with_capacity(bytes.len() + 24)
+                push_size(mut tx, bytes.len())
+                tx.push_str("\r\n")
+                tx.push_bytes(bytes)
+                tx.push_str("\r\n")
+                s.write(tx.view_of(), state.timeout_ms)?
+            } else { s.write(bytes, state.timeout_ms)? }
+        }
+        .Framed { key, sink } => queue_reply(sink, key, .Data(bytes.to_vec()))?
+    }
+}
+
+pub fn Destination.finish(to: Destination, state: ReplyState)
+    needs { veriprox.io.Native } fails { veriprox.io.Error }
+{
+    match to {
+        .Direct(s) => {
+            if state.chunked { s.write(b"0\r\n\r\n", state.timeout_ms)? }
+        }
+        .Framed { key, sink } => queue_reply(sink, key, .End)?
+    }
+}
+
+pub fn Destination.abort(to: Destination) {
+    if to is .Framed { key, sink } { let _ = try queue_reply(sink, key, .Reset) }
+}
+
+pub fn Destination.respond(
+    to: Destination, mut state: ReplyState, status: u16, fields: [veriprox.core.HeaderPair], body: [u8],
+) needs { veriprox.io.Native } {
+    try {
+        to.head(mut state, status, fields, .Some(body.len()), false)?
+        to.data(state, body)?
+        to.finish(state)?
+    } catch {
+        _ => { state.keep = false; to.abort() }
+    }
+}
+
+/// Transfer ownership of both already-read byte tails after a 101. Never
+/// put upgraded sockets back in the HTTP pool.
+pub fn Destination.bridge(
+    to: Destination, origin: veriprox.io.Stream, client_tail: [u8], origin_tail: [u8],
+    idle_ms: u64, traffic: Traffic,
+) needs { veriprox.io.Native, std.sys.Clock, std.sys.Poll } fails { veriprox.io.Error } {
+    let .Direct(client) = to else { fail .Write }
+    if origin_tail.len() > 0 { client.write(origin_tail, idle_ms)? }
+    if client_tail.len() > 0 { origin.write(client_tail, idle_ms)? }
+    let buf = std.bytes.Bytes.with_capacity(16384)
+    let last = std.sys.Clock.now()
+    loop {
+        if traffic.draining.load(.Acquire) { return }
+        let mask = veriprox.io.wait_both(client, origin, std.num.min(200, idle_ms))
+        if mask < 0 { return }
+        if mask == 0 {
+            if (std.sys.Clock.now() - last) / 1000000 >= idle_ms { return }
+            continue
+        }
+        last = std.sys.Clock.now()
+        if (mask & 1) != 0 {
+            buf.clear()
+            if client.read(mut buf, idle_ms)? == 0 { return }
+            origin.write(buf.view_of(), idle_ms)?
+        }
+        if (mask & 2) != 0 {
+            buf.clear()
+            if origin.read(mut buf, idle_ms)? == 0 { return }
+            client.write(buf.view_of(), idle_ms)?
+        }
+    }
+}

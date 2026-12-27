@@ -47,6 +47,18 @@ pub fn RuntimeState.reload(
     if !report.ok {
         return .Err(report)
     }
+    if st.router.config.listeners != new_cfg.listeners || st.router.config.limits != new_cfg.limits
+        || st.router.config.observability.loki_push_url != new_cfg.observability.loki_push_url
+        || st.router.config.tunnels != new_cfg.tunnels || st.router.config.acme != new_cfg.acme
+    {
+        return .Err(veriprox.core.ValidationReport {
+            ok: false,
+            issues: [veriprox.core.ValidationIssue {
+                path: "$", code: "restart_required",
+                message: "Listener, resource, tunnel, certificate automation and Loki destination changes require a restart",
+            }],
+        })
+    }
     let next_router = match try veriprox.core.CompiledRouter.compile(new_cfg) {
         .Ok(r) => r
         .Err(e) => {

@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Local release contracts. All listeners and test origins bind loopback."""
+import base64
+import concurrent.futures
+import contextlib
+import copy
+import hashlib
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+BINARY = Path(os.environ.get("VERIPROX", "./veriprox")).resolve()
+HOST = "api.example.test"
+MEDIA = bytes(range(256)) * 24000
+
+
+def address(port):
+    return f"127.0.0.1:{port}"
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class Origin(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *unused):
+        pass
+
+    def respond(self, body, status=200):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Origin", self.server.name)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_GET(self):
+        size = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(size)
+        self.server.calls.append((self.path, self.headers, body))
+        if self.path == "/probe":
+            self.respond(b"ok", self.server.probe_status)
+        elif self.path == "/hold":
+            self.server.waiting.set()
+            self.server.release.wait(5)
+            self.respond(self.server.name.encode())
+        elif self.path == "/echo":
+            self.respond(body)
+        elif self.path == "/events":
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b"9\r\ndata: 1\n\n\r\n")
+            self.wfile.flush()
+            self.server.release.wait(5)
+            self.wfile.write(b"9\r\ndata: 2\n\n\r\n0\r\n\r\n")
+        elif self.path == "/media/":
+            self.respond(MEDIA, 206)
+        elif self.path == "/socket" and self.headers.get("Upgrade", "").lower() == "websocket":
+            key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+            self.send_response_only(101, "Switching Protocols")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
+            self.end_headers()
+            self.wfile.write(b"\x81\x02hi")
+            frame = self.rfile.read(8)
+            if len(frame) == 8 and frame[:2] == b"\x81\x82":
+                self.wfile.write(b"\x81\x02" + bytes([frame[6] ^ frame[2], frame[7] ^ frame[3]]))
+            self.close_connection = True
+        elif self.path == "/fail":
+            self.respond(b"temporarily unavailable", 503)
+        else:
+            self.respond(self.server.name.encode())
+
+    do_HEAD = do_GET
+    do_POST = do_GET
+
+
+@contextlib.contextmanager
+def origin(name, tls=None, handler=Origin):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.daemon_threads = True
+    server.waiting = threading.Event()
+    server.release = threading.Event()
+    server.calls = []
+    server.probe_status = 200
+    server.name = name
+    if tls:
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.release.set()
+        server.shutdown()
+        thread.join(2)
+        server.server_close()
+
+
+def route(port, gate="public"):
+    return dict(id="api", hosts=[HOST, "localhost"], gate={"type": gate},
+                upstream={"endpoints": [address(port)]})
+
+
+def configuration(port, https=False):
+    ports = set()
+    while len(ports) < 4:
+        ports.add(free_port())
+    http_port, admin, metrics, secure = ports
+    listeners = dict(http=address(http_port), admin=address(admin), metrics=address(metrics))
+    if https:
+        listeners["https"] = dict(listen=address(secure), self_signed_dev=True)
+    return dict(version="v1", listeners=listeners, limits=dict(max_connections=12, idle_timeout_ms=5000),
+                routes=[route(port)], observability=dict(metrics_allowed_cidrs=["127.0.0.1/32"], graceful_shutdown_secs=2))
+
+
+def port_of(cfg, kind):
+    listener = cfg["listeners"][kind]
+    if kind == "https":
+        listener = listener["listen"]
+    return int(listener.rsplit(":", 1)[1])
+
+
+def connect(cfg, kind="http", source="127.0.0.1", timeout=4):
+    port = port_of(cfg, kind)
+    if kind == "https":
+        # Pinning the actual trust path is covered by the dedicated origin test.
+        return http.client.HTTPSConnection("localhost", port, timeout=timeout, context=ssl._create_unverified_context())
+    return http.client.HTTPConnection("127.0.0.1", port, timeout=timeout, source_address=(source, 0))
+
+
+def exchange(conn, method="GET", path="/", body=None, host=HOST, **headers):
+    conn.request(method, path, body=body, headers={"Host": host, **headers})
+    response = conn.getresponse()
+    return response.status, response.read(), response.headers
+
+
+def request(cfg, kind="http", **kwargs):
+    source = kwargs.pop("source", "127.0.0.1")
+    with contextlib.closing(connect(cfg, kind, source)) as conn:
+        return exchange(conn, **kwargs)
+
+
+def admin(cfg, path="/health", data=None, method=None):
+    status, body, _ = request(cfg, "admin", path=path, method=method or ("POST" if data is not None else "GET"),
+                              body=None if data is None else json.dumps(data), **{"Content-Type": "application/json"})
+    return status, json.loads(body)
+
+
+def eventually(predicate, seconds=5):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.05)
+    raise AssertionError("condition did not become true before the deadline")
+
+
+@contextlib.contextmanager
+def running(cfg, *args, env=None):
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "config.json"
+        path.write_text(json.dumps(cfg))
+        with (Path(d) / "stderr").open("w+b") as log:
+            p = subprocess.Popen([BINARY, "--config", path, "--serve", *args], stderr=log, env=env)
+            try:
+                def ready():
+                    if p.poll() is not None:
+                        raise AssertionError(f"proxy exited during startup ({p.returncode})")
+                    try:
+                        return admin(cfg)[0] == 200
+                    except OSError:
+                        return False
+                eventually(ready)
+                yield p, log
+            except BaseException:
+                log.seek(0)
+                print(log.read(4096).decode(errors="replace"), file=sys.stderr)
+                raise
+            finally:
+                if p.poll() is None:
+                    p.terminate()
+                    try:
+                        p.wait(timeout=6)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        p.wait()
+                        raise
+            if p.returncode != 0:
+                raise AssertionError(f"unclean exit {p.returncode}")
+
+
+class Live(unittest.TestCase):
+    def test_reload_peer_and_metrics(self):
+        with origin("one") as a, origin("two") as b:
+            cfg = configuration(a.server_port)
+            cfg["routes"][0]["gate"] = {"type": "owner_only"}
+            with running(cfg) as (_, log), contextlib.closing(connect(cfg)) as client:
+                self.assertEqual(exchange(client)[:2], (200, b"one"))
+                first = client.sock
+                self.assertIsNotNone(first)
+                self.assertEqual(request(cfg, source="127.0.0.2", **{"X-Forwarded-For": "127.0.0.1"})[0], 403)
+                next_cfg = copy.deepcopy(cfg)
+                next_cfg["routes"][0]["upstream"]["endpoints"] = [address(b.server_port)]
+                self.assertEqual(admin(cfg, "/load", next_cfg)[1]["generation"], 2)
+                self.assertEqual(exchange(client)[:2], (200, b"two"))
+                self.assertIs(first, client.sock)
+                broken = copy.deepcopy(cfg)
+                broken["listeners"]["http"] = "0.0.0.0:8080"
+                self.assertEqual(admin(cfg, "/load", broken)[0], 422)
+                self.assertEqual(admin(cfg)[1]["generation"], 2)
+                self.assertEqual(exchange(client, path="/media/file%20name?api_key=opaque-test-value",
+                                          **{"X-Authentik-User": "ignored", "Authorization": "test-private-header"})[:2],
+                                 (200, b"two"))
+                self.assertIs(first, client.sock)
+                self.assertEqual(b.calls[-1][0], "/media/file%20name?api_key=opaque-test-value")
+                self.assertIsNone(b.calls[-1][1].get("X-Authentik-User"))
+                self.assertEqual(b.calls[-1][1].get("X-Forwarded-For"), "127.0.0.1")
+                self.assertEqual(admin(cfg, "/config", {"emit_access_logs": False}, "PATCH")[0], 200)
+                self.assertEqual(request(cfg, "metrics", path="/metrics", source="127.0.0.2")[0], 403)
+                self.assertEqual(request(cfg, "metrics", path="/config")[0], 404)
+                status, text, _ = request(cfg, "metrics", path="/metrics")
+                self.assertEqual(status, 200)
+                for value in [b"veriprox_http_requests_total{", b"veriprox_http_request_duration_seconds_bucket{",
+                              b"veriprox_config_reloads_rejected_total 1", b"veriprox_config_generation 3",
+                              b'veriprox_client_profiles_total{class=', b"veriprox_process_resident_memory_bytes "]:
+                    self.assertIn(value, text)
+                _, om, _ = request(cfg, "metrics", path="/metrics", Accept="application/openmetrics-text")
+                self.assertTrue(om.rstrip().endswith(b"# EOF"))
+                log.seek(0)
+                content = log.read()
+                self.assertIn(b"[REDACTED]", content)
+                self.assertNotIn(b"test-private-header", content)
+                self.assertNotIn(b"opaque-test-value", content)
+
+
+    def test_streaming_and_upgrade(self):
+        with origin("app") as a:
+            cfg = configuration(a.server_port, https=True)
+            cfg["routes"][0]["upstream"]["flush_immediately"] = True
+            with running(cfg):
+                self.assertEqual(request(cfg, "https", host="localhost")[:2], (200, b"app"))
+                self.assertEqual(request(cfg, "https")[0], 421)
+                self.assertEqual(request(cfg, path="/media/")[:2], (206, MEDIA))
+                head, body, fields = request(cfg, path="/media/", method="HEAD")
+                self.assertEqual((head, body, fields["Content-Length"]), (206, b"", str(len(MEDIA))))
+                with contextlib.closing(connect(cfg)) as conn:
+                    conn.request("POST", "/echo", [b"first", b"second"], {"Host": HOST}, encode_chunked=True)
+                    self.assertEqual(conn.getresponse().read(), b"firstsecond")
+                    self.assertEqual(exchange(conn)[:2], (200, b"app"))
+                with contextlib.closing(connect(cfg, timeout=2)) as conn:
+                    conn.request("GET", "/events", headers={"Host": HOST})
+                    response = conn.getresponse()
+                    self.assertEqual(response.read(9), b"data: 1\n\n")
+                    a.release.set()
+                    self.assertEqual(response.read(), b"data: 2\n\n")
+                with socket.create_connection(("127.0.0.1", port_of(cfg, "http")), 3) as sock:
+                    key = base64.b64encode(os.urandom(16)).decode()
+                    sock.sendall((f"GET /socket HTTP/1.1\r\nHost: {HOST}\r\nConnection: Upgrade\r\n"
+                                  "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+                                  f"Sec-WebSocket-Key: {key}\r\n\r\n").encode())
+                    with sock.makefile("rb") as f:
+                        self.assertIn(b"101 Switching Protocols", f.readline())
+                        while f.readline() not in (b"\r\n", b""):
+                            pass
+                        self.assertEqual(f.read(4), b"\x81\x02hi")
+                        mask = os.urandom(4)
+                        sock.sendall(b"\x81\x82" + mask + bytes(b ^ m for b, m in zip(b"ok", mask)))
+                        self.assertEqual(f.read(4), b"\x81\x02ok")
+
+    def test_shared_slot_and_graceful_drain(self):
+        with origin("app") as a:
+            cfg = configuration(a.server_port)
+            cfg["routes"][0]["swarm"] = dict(enabled=True, max_in_flight=1, tarpit_delay_ms=30)
+            with running(cfg) as (proc, _), concurrent.futures.ThreadPoolExecutor(1) as executor:
+                held = executor.submit(request, cfg, path="/hold")
+                self.assertTrue(a.waiting.wait(3))
+                try:
+                    self.assertEqual(admin(cfg, "/swarm/status")[1]["in_flight_total"], 1)
+                    start = time.monotonic()
+                    self.assertEqual(request(cfg)[0], 429)
+                    self.assertGreaterEqual(time.monotonic() - start, 0.025)
+                    proc.send_signal(signal.SIGTERM)
+                    time.sleep(0.15)
+                    self.assertIsNone(proc.poll())
+                finally:
+                    a.release.set()
+                self.assertEqual(held.result(timeout=3)[:2], (200, b"app"))
+                self.assertEqual(proc.wait(timeout=4), 0)
+
+    def test_health_affinity_and_passive_ejection(self):
+        with origin("one") as a, origin("two") as b:
+            cfg = configuration(a.server_port)
+            up = cfg["routes"][0]["upstream"]
+            up["endpoints"].append(address(b.server_port))
+            up["health"] = dict(health_uri="/probe", health_interval_secs=1, fail_duration_secs=1, sticky_cookie="sid")
+            with running(cfg):
+                eventually(lambda: a.calls and b.calls)
+                self.assertEqual({request(cfg)[1] for _ in range(2)}, {b"one", b"two"})
+                results = {request(cfg, Cookie="sid=sticky")[1] for _ in range(4)}
+                self.assertEqual(len(results), 1)
+                pinned = results.pop()
+                other = b"one" if pinned == b"two" else b"two"
+                self.assertEqual(request(cfg, path="/fail", Cookie="sid=sticky")[0], 503)
+                self.assertEqual(request(cfg, Cookie="sid=sticky")[1], other)
+                a.probe_status = 503
+                eventually(lambda: f'endpoint="{address(a.server_port)}"' in request(cfg, "metrics", path="/metrics")[1].decode())
+                eventually(lambda: all(request(cfg)[1] == b"two" for _ in range(3)))
+                a.probe_status = 200
+                eventually(lambda: any(request(cfg)[1] == b"one" for _ in range(2)))
+
+    def test_pinned_origin(self):
+        with tempfile.TemporaryDirectory() as d:
+            def pem(name):
+                return str(Path(d) / name)
+            def openssl(*args):
+                subprocess.run(["openssl", *args], cwd=d, check=True, capture_output=True)
+            openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                    "-subj", "/CN=Local verification CA", "-keyout", "ca.key", "-out", "ca.pem", "-days", "1",
+                    "-addext", "basicConstraints=critical,CA:TRUE")
+            for name, usage in [("origin", "serverAuth"), ("client", "clientAuth")]:
+                openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                        "-subj", f"/CN={name}.example.test", "-keyout", name + ".key", "-out", name + ".csr")
+                Path(d, "extensions").write_text(f"subjectAltName=DNS:{name}.example.test\nextendedKeyUsage={usage}\n")
+                openssl("x509", "-req", "-in", name + ".csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+                        "-CAcreateserial", "-extfile", "extensions", "-days", "1", "-out", name + ".pem")
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(pem("origin.pem"), pem("origin.key"))
+            context.load_verify_locations(pem("ca.pem"))
+            context.verify_mode = ssl.CERT_REQUIRED
+            with origin("pinned", context) as a:
+                cfg = configuration(a.server_port)
+                up = cfg["routes"][0]["upstream"]
+                up.update(mtls=dict(server_name="origin.example.test", server_ca_pem_path=pem("ca.pem"),
+                                    client_cert_pem_path=pem("client.pem"), client_key_pem_path=pem("client.key")),
+                          health_check_path="/probe", preserve_original_host_header="X-Original-Host")
+                with running(cfg):
+                    self.assertEqual(request(cfg)[:2], (200, b"pinned"))
+                    observed = next(h for path, h, _ in a.calls if path == "/")
+                    self.assertEqual(observed["Host"], "origin.example.test")
+                    self.assertEqual(observed["X-Original-Host"], HOST)
+                    eventually(lambda: b'veriprox_upstream_mtls_probe_success{route="api"} 1' in
+                               request(cfg, "metrics", path="/metrics")[1])
+                    bad = copy.deepcopy(cfg)
+                    bad["routes"][0]["upstream"]["mtls"]["client_key_pem_path"] = pem("missing")
+                    self.assertEqual(admin(cfg, "/load", bad)[0], 422)
+                    self.assertEqual(admin(cfg)[1]["generation"], 1)
+                    bad = copy.deepcopy(cfg)
+                    bad["routes"][0]["upstream"]["mtls"]["server_name"] = "different.example.test"
+                    self.assertEqual(admin(cfg, "/load", bad)[0], 200)
+                    self.assertIn(request(cfg)[0], (502, 503))
+                    self.assertEqual(len([p for p, _, _ in a.calls if p == "/"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

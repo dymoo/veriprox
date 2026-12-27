@@ -1,0 +1,44 @@
+namespace veriprox.server
+
+priv fn probe_loop(rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>, traffic: Traffic, m: ProxyMetrics)
+    needs { veriprox.io.Native, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Poll }
+{
+    let s = Snapshot.read(rt)
+    let next: Map<str, u64> = Map.new()
+    while !traffic.draining.load(.Acquire) {
+        if s.refresh(traffic, rt) { next.clear() }
+        let now = std.sys.Clock.now() / 1000000
+        for route in s.router.config.routes {
+            let .Some(up) = route.upstream else { continue }
+            let hc = up.health_policy()
+            if hc.health_uri.is_none() && up.tls_identity().is_none() { continue }
+            if (next.get_cloned(route.id) ?? 0) > now { continue }
+            next.insert(route.id.clone(), now + hc.health_interval_secs * 1000)
+            let all_ok = true
+            let expiry: i64 = -1
+            for ep in up.endpoints {
+                if traffic.draining.load(.Acquire) || s.generation != traffic.epoch.load(.Acquire) { break }
+                let probe = try probe_endpoint_health(ep, route.hosts[0], up, hc.health_uri ?? "/")
+                let ok = match probe {
+                    .Ok(result) => {
+                        if result.expiry > 0 && (expiry < 0 || result.expiry < expiry) { expiry = result.expiry }
+                        hc.health_uri.is_none() || (result.status >= 200 && result.status < 400)
+                    }
+                    .Err(_) => false
+                }
+                if !ok { all_ok = false }
+                traffic.mark(s.generation, route.id, ep, ok, true, expiry, 0)
+                let _ = try m.upstream_healthy.set([route.id.clone(), ep.clone()], if ok { 1 } else { 0 })
+            }
+            if up.tls_identity() is .Some(pin) {
+                let _ = try m.upstream_mtls_probe_success.set([route.id.clone()], if all_ok { 1 } else { 0 })
+                if expiry > 0 { let _ = try m.upstream_mtls_cert_not_after_seconds.set([route.id.clone(), "server"], expiry) }
+                if (try origin_context(pin)) is .Ok(ctx) {
+                    let _ = try m.upstream_mtls_cert_not_after_seconds.set([route.id.clone(), "client"], ctx.expiry)
+                    ctx.close()
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}

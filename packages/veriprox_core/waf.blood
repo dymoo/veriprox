@@ -71,9 +71,9 @@ pub struct WafState {
 pub fn WafState.new(sip_key: std.crypto.SipKey, max_entries: u64, max_traces: u64) -> WafState {
     WafState {
         records: std.SecureMap.with_key<str, BehaviorRecord>(sip_key),
-        max_entries: std.num.max(max_entries, 16),
+        max_entries,
         traces: [],
-        max_traces: std.num.max(max_traces, 16),
+        max_traces,
     }
 }
 

@@ -1,0 +1,125 @@
+namespace veriprox.server
+
+priv fn serve_control(
+    listener: Listener, exporter: bool, rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    traffic: Traffic, m: ProxyMetrics,
+) needs { veriprox.io.Native, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } {
+    let .Some(fd) = listener.socket else { return }
+    let handle = rt.share()
+    provide { AdminApi.Live(move handle) } {
+        while !traffic.draining.load(.Acquire) {
+            if !veriprox.io.wait_listener(fd, 100) { continue }
+            let client = std.sys.Net.accept(fd) catch { _ => continue }
+            let s = veriprox.io.Stream.take(move client) catch { _ => continue }
+            let to = Destination.Direct(move s)
+            defer to.close()
+            let .Some(c) = client_stream(to) else { continue }
+            let .Some(peer) = c.peer() else { continue }
+            let limits = veriprox.core.LimitsConfig {
+                header_timeout_ms: 2500, body_timeout_ms: 5000, max_body_bytes: if exporter { 0 } else { 4194304 },
+            }
+            let rx = std.bytes.Bytes.new()
+            let .Some((req, data)) = next_request(c, mut rx, limits, m) else { continue }
+            let state = ReplyState { timeout_ms: 5000 }
+            let path = req.target.split("?")[0].clone()
+            if req.method == "GET" && (path == "/healthz" || path == "/readyz" || path == "/health") {
+                let ok = path != "/readyz" || (traffic.ready.load(.Acquire) && !traffic.draining.load(.Acquire))
+                let reply = if exporter { r#"{"status":"ok"}"# } else { std.json.encode(AdminApi.health()) }
+                json_reply(to, mut state, if ok { 200 } else { 503 }, if ok { reply } else { r#"{"status":"pending"}"# })
+            } else if req.method == "GET" && path == "/metrics" {
+                let allowed = std.sync.Shared.with_mutex(rt) { st => st.router.is_metrics_peer_allowed(peer) }
+                if !allowed { to.respond(mut state, 403, [], b"forbidden\n"); continue }
+                m.collect_process()
+                let _ = traffic.status(m)
+                let om = wants_openmetrics(req.headers)
+                let payload = if om { m.registry.export_openmetrics() } else { m.registry.export_prometheus() }
+                let ct = if om { metrics.CONTENT_TYPE_OPENMETRICS } else { metrics.CONTENT_TYPE_PROMETHEUS }
+                to.respond(mut state, 200, [veriprox.core.HeaderPair { name: "Content-Type", value: ct }], payload)
+            } else if exporter {
+                to.respond(mut state, 404, [], b"not found\n")
+            } else {
+                let text = std.text.from_utf8(data) catch { _ => "" }
+                dispatch_admin(to, mut state, req, path, text, rt, traffic, m)
+            }
+        }
+    }
+}
+
+priv fn wants_openmetrics(headers: [veriprox.core.HeaderPair]) -> bool {
+    for h in headers {
+        if veriprox.core.eq_ascii_icase(h.name, "accept") && veriprox.core.contains_ascii_icase(h.value, "application/openmetrics-text") { return true }
+    }
+    false
+}
+
+priv fn json_reply(to: Destination, mut state: ReplyState, status: u16, text: str) needs { veriprox.io.Native } {
+    to.respond(mut state, status, [veriprox.core.HeaderPair { name: "Content-Type", value: "application/json" }], text)
+}
+
+priv fn dispatch_admin(
+    to: Destination, mut state: ReplyState, req: veriprox.core.ParsedHttp1Request, path: str, body: str,
+    rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>, traffic: Traffic, m: ProxyMetrics,
+) needs { veriprox.io.Native, std.sys.Clock, std.sys.Fs, AdminApi } {
+    let method = req.method
+    let bad = r#"{"error":"invalid_json"}"#
+    if method == "GET" && path == "/config" { json_reply(to, mut state, 200, std.json.encode(AdminApi.get_config())); return }
+    if method == "GET" && path == "/swarm/status" { json_reply(to, mut state, 200, std.json.encode(traffic.status(m))); return }
+    if method == "GET" && path == "/waf/traces" { json_reply(to, mut state, 200, std.json.encode(traffic.traces())); return }
+    if path == "/explain" && (method == "POST" || method == "GET") {
+        let query = if method == "POST" {
+            std.json.decode<ExplainRequest>(body) catch { _ => { json_reply(to, mut state, 400, bad); return } }
+        } else {
+            let target = veriprox.core.canonicalize_target(req.target) catch { _ => { json_reply(to, mut state, 400, bad); return } }
+            let args = ExplainRequest { host: "", target: "/" }
+            for pair in target.query_params {
+                if pair.name == "host" { args.host = pair.value.clone() }
+                if pair.name == "path" { args.target = pair.value.clone() }
+                if pair.name == "method" { args.method = pair.value.clone() }
+                if pair.name == "peer_ip" { args.peer_ip = pair.value.clone() }
+            }
+            args
+        }
+        json_reply(to, mut state, 200, std.json.encode(AdminApi.explain_route(query)))
+        return
+    }
+    let result: Result<AdminReloadResult, AdminError> = if method == "POST" && path == "/load" {
+        let cfg = veriprox.core.parse_config_json(body) catch { _ => {
+            m.reloaded(false, 0)
+            json_reply(to, mut state, 400, bad)
+            return
+        } }
+        let report = veriprox.core.validate_config(cfg)
+        if !report.ok {
+            m.reloaded(false, 0)
+            json_reply(to, mut state, 422, std.json.encode(report))
+            return
+        }
+        if !check_origin_identities(cfg) {
+            m.reloaded(false, 0)
+            json_reply(to, mut state, 422, r#"{"error":"invalid_origin_identity"}"#)
+            return
+        }
+        try AdminApi.load_config(cfg)
+    } else if method == "PATCH" && path == "/config" {
+        let patch = std.json.decode<AdminConfigPatch>(body) catch { _ => {
+            m.reloaded(false, 0)
+            json_reply(to, mut state, 400, bad)
+            return
+        } }
+        try AdminApi.patch_config(patch)
+    } else {
+        to.respond(mut state, 404, [], b"not found\n")
+        return
+    }
+    match result {
+        .Ok(info) => {
+            traffic.publish(rt)
+            m.reloaded(true, info.generation)
+            json_reply(to, mut state, 200, std.json.encode(info))
+        }
+        .Err(.InvalidConfig { detail }) => {
+            m.reloaded(false, 0)
+            json_reply(to, mut state, 422, detail)
+        }
+    }
+}
