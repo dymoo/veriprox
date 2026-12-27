@@ -64,48 +64,41 @@ test "compile_cluster_snapshot resolves EndpointSlices and joins WafPolicy onto 
     assert up.endpoints[1] == "198.51.100.12:8080"
 }
 
-test "zero-socket K8s API watcher reconciles resources via http.Client.Stub" {
-    let eps_json = std.json.encode(EdgePolicyList {
-        items: [
-            EdgePolicy {
-                metadata: ObjectMeta { name: "api", r#namespace: "apps" },
-                spec: EdgePolicySpec {
-                    hosts: ["api.example.com"],
-                    gate: veriprox.core.SecurityGateConfig { r#type: "public" },
-                    service_name: "api-svc",
-                    service_port: 3000,
-                },
-            },
-        ],
-    })
-    let empty_wafs = std.json.encode(WafPolicyList {})
-    let empty_tuns = std.json.encode(TunnelRouteList {})
-    let slices_json = std.json.encode(ServiceEndpointsList {
-        items: [
-            ServiceEndpoints {
-                service_name: "api-svc",
-                r#namespace: "apps",
-                ready_addresses: ["192.0.2.50"],
-            },
-        ],
-    })
+priv layer ResourceApi.Fixture: ResourceApi needs { http.Client } {
+    fn get(path: str) -> str fails { K8sWatchError } {
+        let req = http.ClientRequest.get("https://kubernetes.default.svc$path")
+        let res = http.Client.execute(req) catch { _ => fail .ApiRequestFailed { resource: path.clone(), detail: "fixture" } }
+        if res.status != 200 { fail .ApiRequestFailed { resource: path.clone(), detail: "status" } }
+        res.text() catch { _ => fail .DecodeFailed { resource: path.clone() } }
+    }
+}
 
-    provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_get("/apis/veriprox.io/v1alpha1/namespaces/apps/edgepolicies", 200, eps_json)
-        http.ClientStubCtrl.on_get("/apis/veriprox.io/v1alpha1/namespaces/apps/wafpolicies", 200, empty_wafs)
-        http.ClientStubCtrl.on_get("/apis/veriprox.io/v1alpha1/namespaces/apps/tunnelroutes", 200, empty_tuns)
-        http.ClientStubCtrl.on_get("/apis/discovery.k8s.io/v1/namespaces/apps/endpointslices", 200, slices_json)
-
-        let k8s_cfg = K8sClientConfig {
-            api_base: "https://kubernetes.default.svc",
-            r#namespace: "apps",
-            bearer_token: std.Redacted.new("k8s-sa-token-mock"),
-        }
-        let report = reconcile_once(k8s_cfg, veriprox.core.ProxyConfig {})?
-        assert report.validation.ok
-        assert report.routes_compiled == 1
-        assert report.endpoints_resolved == 1
-        let .Some(up) = report.config.routes[0].upstream else { fail std.NotFound {} }
-        assert up.endpoints[0] == "192.0.2.50:3000"
+test "Kubernetes API uses real named Service ports, ready EndpointSlices, exact and prefix paths" {
+    let services = r#"{"items":[{"metadata":{"name":"api","namespace":"apps"},"spec":{"ports":[{"name":"web","port":80,"targetPort":3000},{"name":"metrics","port":2020}]}}]}"#
+    let slices = r#"{"items":[{"metadata":{"name":"api-123","namespace":"apps","labels":{"kubernetes.io/service-name":"api"}},"addressType":"IPv4","ports":[{"name":"metrics","port":9090},{"name":"web","port":3000}],"endpoints":[{"addresses":["192.0.2.50"],"conditions":{"ready":true}},{"addresses":["192.0.2.51"],"conditions":{"ready":false}},{"addresses":["192.0.2.52"],"conditions":{"ready":true,"terminating":true}}]}]}"#
+    let ingresses = r#"{"items":[{"metadata":{"name":"app","namespace":"apps"},"spec":{"ingressClassName":"veriprox","rules":[{"host":"api.example.test","http":{"paths":[{"path":"/status","pathType":"Exact","backend":{"service":{"name":"api","port":{"name":"web"}}}},{"path":"/api/","pathType":"Prefix","backend":{"service":{"name":"api","port":{"number":80}}}}]}}]}},{"metadata":{"name":"other","namespace":"apps"},"spec":{"ingressClassName":"other"}}]}"#
+    let edge = r#"{"items":[{"metadata":{"namespace":"apps","name":"policy"},"spec":{"targetRef":{"kind":"Ingress","name":"app"},"gate":{"mode":"owner_only"},"wafPolicyRef":"api-waf","allowedMethods":["GET"]}}]}"#
+    let waf = r#"{"items":[{"metadata":{"namespace":"apps","name":"api-waf"},"spec":{"enabled":true,"mode":"shadow_log"}}]}"#
+    provide { http.Client.Stub(.empty()), ResourceApi.Fixture } {
+        http.ClientStubCtrl.on_get("/api/v1/namespaces/apps/services", 200, services)
+        http.ClientStubCtrl.on_get("/apis/discovery.k8s.io/v1/namespaces/apps/endpointslices", 200, slices)
+        http.ClientStubCtrl.on_get("/apis/networking.k8s.io/v1/namespaces/apps/ingresses", 200, ingresses)
+        http.ClientStubCtrl.on_get("/apis/veriprox.io/v1alpha1/namespaces/apps/edgepolicies", 200, edge)
+        http.ClientStubCtrl.on_get("/apis/veriprox.io/v1alpha1/namespaces/apps/wafpolicies", 200, waf)
+        http.ClientStubCtrl.on_get("/apis/veriprox.io/v1alpha1/namespaces/apps/tunnelroutes", 200, r#"{"items":[]}"#)
+        let report = reconcile_once("apps", veriprox.core.default_standalone_config("127.0.0.1:9001"))?
+        assert report.validation.ok && report.routes_compiled == 2
+        assert report.config.routes.len() == 3 && report.endpoints_resolved == 2
+        let route = report.config.routes[1]
+        assert route.gate.r#type == "owner_only" && route.methods.contains("GET")
+        let .Some(w) = route.waf else { fail std.NotFound {} }
+        assert w.mode == "shadow_log"
+        let .Some(up) = route.upstream else { fail std.NotFound {} }
+        assert up.endpoints.len() == 1 && up.endpoints[0] == "192.0.2.50:3000"
+        let router = veriprox.core.CompiledRouter.compile(report.config)?
+        assert router.match_route("api.example.test", "/status", "GET") == .Matched(1)
+        assert router.match_route("api.example.test", "/status/child", "GET") == .NotFound
+        assert router.match_route("api.example.test", "/api", "GET") == .Matched(2)
+        assert router.match_route("api.example.test", "/api/data", "GET") == .Matched(2)
     }
 }

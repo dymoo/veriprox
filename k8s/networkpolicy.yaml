@@ -18,6 +18,13 @@ spec:
           port: 8443
         - protocol: UDP
           port: 8443
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 2020
   egress:
     # DNS resolution
     - ports:
@@ -25,14 +32,16 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # Kubernetes API server + Cloudflare Tunnel QUIC/HTTPS edge + cluster pod backends
+    # Kubernetes API and HTTPS Access public keys
     - ports:
         - protocol: TCP
           port: 443
-        - protocol: UDP
-          port: 7844
         - protocol: TCP
           port: 6443
+    # Select pod ports explicitly. Add the target ports for your Services.
+    - to:
+        - podSelector: {}
+      ports:
         - protocol: TCP
           port: 8080
         - protocol: TCP

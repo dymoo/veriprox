@@ -1,33 +1,5 @@
 namespace veriprox.k8s
 
-/// Kubernetes API server connection settings with a `std.Redacted<str>` bearer token.
-pub struct K8sClientConfig {
-    pub api_base: str = "https://kubernetes.default.svc"
-    pub r#namespace: str = "default"
-    pub bearer_token: std.Redacted<str>
-}
-
-/// Wrapper list returned by Kubernetes API `/apis/veriprox.io/v1alpha1/...`.
-@derive(std.Json, Eq, Show)
-pub struct EdgePolicyList {
-    pub items: Vec<EdgePolicy> = []
-}
-
-@derive(std.Json, Eq, Show)
-pub struct WafPolicyList {
-    pub items: Vec<WafPolicy> = []
-}
-
-@derive(std.Json, Eq, Show)
-pub struct TunnelRouteList {
-    pub items: Vec<TunnelRoute> = []
-}
-
-@derive(std.Json, Eq, Show)
-pub struct ServiceEndpointsList {
-    pub items: Vec<ServiceEndpoints> = []
-}
-
 @derive(Eq, Show)
 pub enum K8sWatchError {
     ApiRequestFailed { resource: str, detail: str }
@@ -35,76 +7,56 @@ pub enum K8sWatchError {
     InvalidCompiledConfig { reason: str }
 }
 
-/// **Blood Idiom: Effect-driven Kubernetes Reconciler over `needs { http.Client }`!**
-///
-/// Runs identically against a live k3s/Kubernetes API server (`provide { http.Client.Host }`)
-/// AND in zero-socket deterministic unit tests (`provide { http.Client.Stub(...) }`)!
-pub fn reconcile_once(
-    k8s: K8sClientConfig,
-    base: veriprox.core.ProxyConfig,
-) -> ReconcileReport needs { http.Client } fails { K8sWatchError } {
-    let ns = k8s.r#namespace
-    let eps = fetch_json_list<EdgePolicyList>(
-        k8s,
-        "edgepolicies",
-        "${k8s.api_base}/apis/veriprox.io/v1alpha1/namespaces/$ns/edgepolicies",
-    )?
-    let wps = fetch_json_list<WafPolicyList>(
-        k8s,
-        "wafpolicies",
-        "${k8s.api_base}/apis/veriprox.io/v1alpha1/namespaces/$ns/wafpolicies",
-    )?
-    let trs = fetch_json_list<TunnelRouteList>(
-        k8s,
-        "tunnelroutes",
-        "${k8s.api_base}/apis/veriprox.io/v1alpha1/namespaces/$ns/tunnelroutes",
-    )?
-    let slices = fetch_json_list<ServiceEndpointsList>(
-        k8s,
-        "endpointslices",
-        "${k8s.api_base}/apis/discovery.k8s.io/v1/namespaces/$ns/endpointslices",
-    )?
+/// The live implementation uses a mounted trust bundle and rotating
+/// service-account token. Tests substitute an in-memory HTTP transport.
+pub service ResourceApi {
+    fn get(path: str) -> str fails { K8sWatchError }
+}
 
+@derive(std.Json)
+priv struct ListMeta {
+    pub r#continue: str = ""
+}
+
+@derive(std.Json)
+pub struct ResourceList<T> {
+    pub metadata: ListMeta = ListMeta {}
+    pub items: Vec<T>
+}
+
+priv fn fetch_list<T: std.Json>(prefix: str, ns: str, resource: str) -> Vec<T>
+    needs { ResourceApi } fails { K8sWatchError }
+{
+    let scope_path = if ns.is_empty() { "" } else { "/namespaces/$ns" }
+    let text = ResourceApi.get("$prefix$scope_path/$resource")?
+    let page = std.json.decode<ResourceList<T>>(text) catch { _ => fail .DecodeFailed { resource: resource.clone() } }
+    if !page.metadata.r#continue.is_empty() {
+        fail .ApiRequestFailed { resource: resource.clone(), detail: "truncated list" }
+    }
+    page.items
+}
+
+pub fn reconcile_once(ns: str, base: veriprox.core.ProxyConfig) -> ReconcileReport
+    needs { ResourceApi } fails { K8sWatchError }
+{
+    if !ns.is_empty() && !valid_namespace(ns) {
+        fail .InvalidCompiledConfig { reason: "invalid controller namespace" }
+    }
+    let services = fetch_list<ServiceRecord>("/api/v1", ns, "services")?
+    let slices = fetch_list<EndpointSlice>("/apis/discovery.k8s.io/v1", ns, "endpointslices")?
+    let ingresses = fetch_list<Ingress>("/apis/networking.k8s.io/v1", ns, "ingresses")?
+    let prefix = "/apis/veriprox.io/v1alpha1"
+    let policies = fetch_list<EdgePolicy>(prefix, ns, "edgepolicies")?
+    let wafs = fetch_list<WafPolicy>(prefix, ns, "wafpolicies")?
+    let tunnels = fetch_list<TunnelRoute>(prefix, ns, "tunnelroutes")?
+    let routes = project_routes(policies, wafs, services, ingresses)?
+    let endpoints = project_slices(services, slices)?
     let snap = ClusterSnapshot {
-        edge_policies: eps.items,
-        waf_policies: wps.items,
-        tunnel_routes: trs.items,
-        endpoint_slices: slices.items,
+        edge_policies: routes, waf_policies: wafs, tunnel_routes: tunnels, endpoint_slices: endpoints,
     }
     let report = compile_cluster_snapshot(base, snap)
     if !report.validation.ok {
-        let msg = if report.validation.issues.len() > 0 {
-            report.validation.issues[0].message.clone()
-        } else {
-            "compiled k8s config failed validation"
-        }
-        fail .InvalidCompiledConfig { reason: msg }
+        fail .InvalidCompiledConfig { reason: report.validation.issues[0].code.clone() }
     }
     report
-}
-
-priv fn fetch_json_list<T: std.Json>(
-    k8s: K8sClientConfig,
-    resource: str,
-    url: str,
-) -> T needs { http.Client } fails { K8sWatchError } {
-    let req0 = http.ClientRequest.get(url)
-    let req1 = req0.with_header("Authorization", "Bearer ${k8s.bearer_token.expose()}") catch {
-        _ => fail .ApiRequestFailed { resource: resource.clone(), detail: "invalid Authorization header" }
-    }
-    let req = req1.with_header("Accept", "application/json") catch {
-        _ => fail .ApiRequestFailed { resource: resource.clone(), detail: "invalid Accept header" }
-    }
-    let resp = http.Client.execute(req) catch {
-        e => fail .ApiRequestFailed { resource: resource.clone(), detail: "$e" }
-    }
-    if resp.status < 200 || resp.status >= 300 {
-        fail .ApiRequestFailed { resource: resource.clone(), detail: "HTTP status ${resp.status}" }
-    }
-    let body_str = resp.text() catch {
-        _ => fail .DecodeFailed { resource: resource.clone() }
-    }
-    std.json.decode<T>(body_str) catch {
-        _ => fail .DecodeFailed { resource: resource.clone() }
-    }
 }

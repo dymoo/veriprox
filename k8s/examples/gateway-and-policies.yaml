@@ -1,8 +1,28 @@
+# Bind only to a Service named webhooks in this namespace.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: webhooks-ingress
+  namespace: veriprox-system
+spec:
+  ingressClassName: veriprox
+  rules:
+    - host: hooks.example.test
+      http:
+        paths:
+          - path: /webhooks
+            pathType: Prefix
+            backend:
+              service:
+                name: webhooks
+                port:
+                  number: 8080
+---
 apiVersion: veriprox.io/v1alpha1
 kind: WafPolicy
 metadata:
   name: strict-webhook-waf
-  namespace: apps
+  namespace: veriprox-system
 spec:
   enabled: true
   mode: block
@@ -19,7 +39,7 @@ apiVersion: veriprox.io/v1alpha1
 kind: EdgePolicy
 metadata:
   name: webhooks-edge-policy
-  namespace: apps
+  namespace: veriprox-system
 spec:
   targetRef:
     kind: Ingress

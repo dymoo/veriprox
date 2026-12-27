@@ -469,6 +469,76 @@ class Live(unittest.TestCase):
     def test_h3(self):
         self.protocol("3")
 
+    def test_kubernetes_reconciliation(self):
+        with origin("base") as base, origin("one") as a, origin("two") as b, tempfile.TemporaryDirectory() as d:
+            ctx, certificate = tls_fixture(d)
+            root = Path(d)
+            root.joinpath("ca.crt").write_bytes(Path(certificate).read_bytes())
+            root.joinpath("namespace").write_text("apps")
+            root.joinpath("token").write_text("fixture-v1")
+            state = dict(token="fixture-v1", port=a.server_port, ready=False)
+            name = dict(namespace="apps", name="docs")
+            backend = dict(service=dict(name="docs", port=dict(number=80)))
+            resources = {
+                "services": [dict(metadata=name, spec=dict(ports=[dict(name="web", port=80)]))],
+                "ingresses": [dict(metadata=name, spec=dict(ingressClassName="veriprox", rules=[
+                    dict(host="docs.example.test", http=dict(paths=[
+                        dict(path="/", pathType="Prefix", backend=backend)
+                    ]))
+                ]))],
+                "edgepolicies": [dict(metadata=name, spec=dict(targetRef=dict(kind="Ingress", name="docs"),
+                                                              gate=dict(mode="public")))],
+                "wafpolicies": [],
+                "tunnelroutes": [],
+            }
+
+            class Api(Origin):
+                def do_GET(self):
+                    if self.headers.get("Authorization") != "Bearer " + state["token"]:
+                        self.respond(b"{}", 401)
+                        return
+                    resource = self.path.split("/")[-1]
+                    self.server.calls.append(resource)
+                    if not state["ready"]:
+                        self.respond(b"{}", 503)
+                        return
+                    if resource == "endpointslices":
+                        items = [dict(metadata=dict(name="docs-local", namespace="apps",
+                                                    labels={"kubernetes.io/service-name": "docs"}),
+                                      addressType="IPv4", ports=[dict(name="web", port=state["port"])],
+                                      endpoints=[dict(addresses=["127.0.0.1"], conditions=dict(ready=True))])]
+                    else:
+                        items = resources[resource]
+                    self.respond(json.dumps({"items": items}).encode())
+
+            with origin("kube", ctx, Api) as api:
+                cfg = configuration(base.server_port)
+                with running(cfg, "--k8s", "--k8s-interval-secs", "1", "--k8s-credentials-dir", d,
+                             "--k8s-api", f"https://{address(api.server_port)}") as (_, log):
+                    self.assertEqual(admin(cfg, "/readyz")[0], 503)
+                    state["ready"] = True
+                    eventually(lambda: admin(cfg, "/readyz")[0] == 200)
+                    self.assertEqual(request(cfg, host="docs.example.test")[:2], (200, b"one"))
+                    self.assertEqual(request(cfg)[:2], (200, b"base"))
+                    gen = admin(cfg)[1]["generation"]
+                    self.assertGreater(gen, 1)
+                    state["ready"] = False
+                    state["port"] = b.server_port
+                    count = len(api.calls)
+                    eventually(lambda: len(api.calls) > count)
+                    self.assertEqual(admin(cfg)[1]["generation"], gen)
+                    self.assertEqual(request(cfg, host="docs.example.test")[:2], (200, b"one"))
+                    state["token"] = "fixture-v2"
+                    root.joinpath("token").write_text(state["token"])
+                    state["ready"] = True
+                    eventually(lambda: admin(cfg)[1]["generation"] > gen)
+                    self.assertEqual(request(cfg, host="docs.example.test")[:2], (200, b"two"))
+                    count = len(api.calls)
+                    eventually(lambda: len(api.calls) >= count + 6)
+                    self.assertEqual(admin(cfg)[1]["generation"], gen + 1)
+                    log.seek(0)
+                    self.assertNotIn(b"fixture-v", log.read())
+
     def test_pinned_origin(self):
         with tempfile.TemporaryDirectory() as d:
             def pem(name):

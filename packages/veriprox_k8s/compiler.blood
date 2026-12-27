@@ -17,8 +17,9 @@ pub fn compile_cluster_snapshot(
     base: veriprox.core.ProxyConfig,
     snap: ClusterSnapshot,
 ) -> ReconcileReport {
-    let routes: Vec<veriprox.core.RouteConfig> = []
-    let tunnels: Vec<veriprox.core.TunnelConfig> = []
+    let routes = base.routes.clone()
+    let issues: Vec<veriprox.core.ValidationIssue> = []
+    let tunnels = base.tunnels.clone()
     let endpoints_resolved: u64 = 0
 
     // Compile TunnelRoute CRDs
@@ -42,18 +43,36 @@ pub fn compile_cluster_snapshot(
 
         // Find matching WafPolicy in same namespace
         let matched_waf: Option<veriprox.core.RouteWafConfig> = .None
+        let matched_mcp: Option<veriprox.core.McpPolicyConfig> = .None
         let matched_swarm: Option<veriprox.core.SwarmConfig> = .None
         for wi in 0..snap.waf_policies.len() {
             let wp = snap.waf_policies[wi]
             if wp.metadata.r#namespace == ep.metadata.r#namespace
-                && wp.spec.target_policy_name == ep.metadata.name
+                && ((ep.spec.wafPolicyRef == .Some(wp.metadata.name.clone())) || (ep.spec.wafPolicyRef.is_none() && wp.spec.target_policy_name == ep.metadata.name))
             {
-                matched_waf = .Some(wp.spec.waf.clone())
+                if matched_waf.is_some() {
+                    issues.push(veriprox.core.ValidationIssue { path: route_id.clone(), code: "duplicate_waf", message: "Multiple WAF policies target this route" })
+                }
+                let policy = wp.spec.waf.clone()
+                if wp.spec.enabled is .Some(v) { policy.enabled = v }
+                if wp.spec.mode is .Some(v) { policy.mode = v.clone() }
+                if wp.spec.schema.is_some() { policy.schema = wp.spec.schema.clone() }
+                matched_waf = .Some(policy)
+                matched_mcp = wp.spec.mcp.clone()
                 matched_swarm = wp.spec.swarm.clone()
-                break
             }
         }
 
+        if ep.spec.wafPolicyRef.is_some() && matched_waf.is_none() {
+            issues.push(veriprox.core.ValidationIssue { path: route_id.clone(), code: "missing_waf", message: "Unknown WafPolicy reference" })
+        }
+        if ep.spec.gate.jwks_url.is_some() || ep.spec.gate.jwks_ca_pem_path.is_some() {
+            issues.push(veriprox.core.ValidationIssue { path: route_id.clone(), code: "key_source", message: "Only local operator config may select a JWKS mirror" })
+        }
+        let response_headers = ep.spec.response_headers.clone()
+        ep.spec.responseHeaders.for_each { name, value =>
+            response_headers.push(veriprox.core.HeaderPair { name: name.clone(), value: value.clone() })
+        }
         // Resolve upstream pod IPs from EndpointSlices (fallback to ClusterIP DNS)
         let upstream_opt: Option<veriprox.core.UpstreamConfig> = if ep.spec.redirect.is_some() {
             .None
@@ -84,6 +103,8 @@ pub fn compile_cluster_snapshot(
             id: route_id,
             hosts: ep.spec.hosts.clone(),
             path_prefixes: ep.spec.path_prefixes.clone(),
+            exact_paths: ep.spec.exact_paths.clone(),
+            mcp: matched_mcp,
             deny_paths: ep.spec.deny_paths.clone(),
             methods: ep.spec.methods.clone(),
             gate: ep.spec.gate.clone(),
@@ -93,7 +114,7 @@ pub fn compile_cluster_snapshot(
             swarm: matched_swarm,
             upstream: upstream_opt,
             redirect: ep.spec.redirect.clone(),
-            response_headers: ep.spec.response_headers.clone(),
+            response_headers,
         })
     }
 
@@ -109,10 +130,11 @@ pub fn compile_cluster_snapshot(
         routes,
     }
     let validation = veriprox.core.validate_config(next_cfg)
+    for item in issues { validation.issues.push(item.clone()); validation.ok = false }
 
     ReconcileReport {
-        routes_compiled: next_cfg.routes.len(),
-        tunnels_compiled: next_cfg.tunnels.len(),
+        routes_compiled: next_cfg.routes.len() - base.routes.len(),
+        tunnels_compiled: next_cfg.tunnels.len() - base.tunnels.len(),
         endpoints_resolved,
         config: next_cfg,
         validation,
@@ -129,16 +151,22 @@ priv fn resolve_service_endpoints(
     if svc.is_empty() { return out }
     for i in 0..slices.len() {
         let s = slices[i]
-        if s.r#namespace == ns && s.service_name == svc {
+        if s.r#namespace == ns && s.service_name == svc && (s.service_port == 0 || s.service_port == port) {
+            let target = if s.target_port == 0 { port } else { s.target_port }
             for j in 0..s.ready_addresses.len() {
                 let addr = s.ready_addresses[j]
                 if addr.contains(":") && !addr.starts_with("[") {
-                    out.push("[$addr]:$port")
+                    out.push("[$addr]:$target")
                 } else {
-                    out.push("$addr:$port")
+                    out.push("$addr:$target")
                 }
             }
         }
     }
-    out
+    out.sort()
+    let unique: Vec<str> = []
+    for ep in out {
+        if unique.is_empty() || unique[unique.len() - 1] != ep { unique.push(ep.clone()) }
+    }
+    unique
 }

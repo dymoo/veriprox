@@ -123,9 +123,13 @@ pub struct ObservabilityConfig {
 @derive(std.Json, Eq, Show)
 @std.Json(deny_unknown_fields)
 pub struct SecurityGateConfig {
+    @std.Json(alias: "mode")
     pub r#type: str = "owner_only"
+    @std.Json(alias: "teamName")
     pub team_name: Option<str> = .None
+    @std.Json(alias: "audTags")
     pub aud_tags: Vec<str> = []
+    @std.Json(alias: "requireTunnel")
     pub require_tunnel: bool = true
     /// Optional operator-managed HTTPS JWKS mirror, with its own CA bundle.
     pub jwks_url: Option<str> = .None
@@ -533,78 +537,6 @@ pub fn default_standalone_config(upstream_addr: str) -> ProxyConfig {
             },
         ],
     }
-}
-
-/// Machine-readable JSON Schema (Draft 2020-12) for `veriprox` configuration.
-pub fn config_json_schema() -> str {
-    r#"{
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://veriprox.io/schemas/v1/config.schema.json",
-  "title": "Veriprox ProxyConfig v1",
-  "type": "object",
-  "required": ["version", "routes"],
-  "properties": {
-    "version": { "const": "v1" },
-    "listeners": {
-      "type": "object",
-      "properties": {
-        "http": { "type": ["string", "null"] },
-        "https": { "type": ["object", "null"] },
-        "admin": { "type": ["string", "null"] },
-        "metrics": { "type": ["string", "null"] }
-      }
-    },
-    "limits": {
-      "type": "object",
-      "properties": {
-        "max_header_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576 },
-        "max_header_count": { "type": "integer", "minimum": 1, "maximum": 512 },
-        "max_request_line_bytes": { "type": "integer", "minimum": 1, "maximum": 65536 },
-        "max_body_bytes": { "type": "integer", "minimum": 0 },
-        "max_chunk_size": { "type": "integer", "minimum": 1 },
-        "max_keepalive_requests": { "type": "integer", "minimum": 1 },
-        "max_connections": { "type": "integer", "minimum": 1 }
-      }
-    },
-    "trust": {
-      "type": "object",
-      "properties": {
-        "owner_cidrs": { "type": "array", "items": { "type": "string" } },
-        "internal_cidrs": { "type": "array", "items": { "type": "string" } },
-        "tunnel_cidrs": { "type": "array", "items": { "type": "string" } },
-        "never_public_hosts": { "type": "array", "items": { "type": "string" } }
-      }
-    },
-    "waf": {
-      "type": "object",
-      "properties": {
-        "enabled": { "type": "boolean" },
-        "default_action": { "enum": ["allow", "shadow_log", "throttle", "block", "abort"] },
-        "throttle_threshold": { "type": "integer", "minimum": 0, "maximum": 1000 },
-        "block_threshold": { "type": "integer", "minimum": 0, "maximum": 1000 },
-        "abort_threshold": { "type": "integer", "minimum": 0, "maximum": 1000 }
-      }
-    },
-    "routes": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["id", "hosts", "gate"],
-        "properties": {
-          "id": { "type": "string", "minLength": 1 },
-          "hosts": { "type": "array", "minItems": 1, "items": { "type": "string" } },
-          "gate": {
-            "type": "object",
-            "required": ["type"],
-            "properties": {
-              "type": { "enum": ["public", "owner_only", "internal_only", "tunnel_only", "access_gated"] }
-            }
-          }
-        }
-      }
-    }
-  }
-}"#
 }
 
 priv fn validate_cidr_list(path: str, cidrs: Vec<str>, mut issues: Vec<ValidationIssue>) {

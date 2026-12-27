@@ -12,16 +12,28 @@ data:
         "https": {
           "listen": "0.0.0.0:8443",
           "enable_http3": true,
+          "self_signed_dev": false,
+          "advertised_http3_port": 443,
           "quic_listen": "0.0.0.0:8443",
           "alt_svc_max_age": 86400,
           "cert_pem_path": "/etc/veriprox/tls/tls.crt",
           "key_pem_path": "/etc/veriprox/tls/tls.key"
         },
-        "admin": "127.0.0.1:2019"
+        "admin": null,
+        "metrics": "0.0.0.0:2020"
+      },
+      "limits": {
+        "max_connections": 128,
+        "max_body_bytes": 2097152,
+        "max_tarpits": 8
+      },
+      "observability": {
+        "metrics_allowed_cidrs": ["127.0.0.1/32", "::1/128", "192.0.2.0/24"],
+        "graceful_shutdown_secs": 20
       },
       "trust": {
         "owner_cidrs": ["127.0.0.1/32", "::1/128", "192.0.2.0/24"],
-        "internal_cidrs": ["127.0.0.1/32", "::1/128", "10.0.0.0/8"],
+        "internal_cidrs": ["127.0.0.1/32", "::1/128", "198.51.100.0/24"],
         "tunnel_cidrs": ["127.0.0.1/32", "::1/128"]
       },
       "waf": {

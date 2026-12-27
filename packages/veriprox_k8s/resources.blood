@@ -1,0 +1,219 @@
+namespace veriprox.k8s
+
+/// Only the projection needed to route a networking.k8s.io/v1 Ingress is
+/// decoded. Kubernetes metadata and status may contain unrelated fields.
+@derive(std.Json)
+pub struct Ingress {
+    pub metadata: ObjectMeta
+    pub spec: IngressSpec
+}
+
+@derive(std.Json)
+pub struct IngressSpec {
+    pub ingressClassName: Option<str> = .None
+    pub rules: Vec<IngressRule> = []
+}
+
+@derive(std.Json)
+pub struct IngressRule {
+    pub host: str = ""
+    pub http: Option<IngressHttp> = .None
+}
+
+@derive(std.Json)
+pub struct IngressHttp { pub paths: Vec<IngressPath> }
+
+@derive(std.Json)
+pub struct IngressPath {
+    pub path: str = "/"
+    pub pathType: str
+    pub backend: Backend
+}
+
+@derive(std.Json)
+pub struct Backend { pub service: Option<BackendService> = .None }
+
+@derive(std.Json)
+pub struct BackendService {
+    pub name: str
+    pub port: PortReference
+}
+
+@derive(std.Json)
+pub struct PortReference {
+    pub name: Option<str> = .None
+    pub number: Option<u16> = .None
+}
+
+@derive(std.Json)
+pub struct ServiceRecord {
+    pub metadata: ObjectMeta
+    pub spec: ServiceSpec
+}
+
+@derive(std.Json)
+pub struct ServiceSpec {
+    pub r#type: str = "ClusterIP"
+    pub ports: Vec<ServicePort> = []
+}
+
+@derive(std.Json)
+pub struct ServicePort {
+    pub name: str = ""
+    pub port: u16
+    pub protocol: str = "TCP"
+}
+
+@derive(std.Json)
+pub struct EndpointSlice {
+    pub metadata: ObjectMeta
+    pub addressType: str
+    pub ports: Vec<SlicePort> = []
+    pub endpoints: Vec<Endpoint> = []
+}
+
+@derive(std.Json)
+pub struct SlicePort {
+    pub name: Option<str> = .None
+    pub port: Option<u16> = .None
+    pub protocol: str = "TCP"
+}
+
+@derive(std.Json)
+pub struct Endpoint {
+    pub addresses: Vec<str>
+    pub conditions: Conditions = Conditions {}
+}
+
+@derive(std.Json)
+pub struct Conditions {
+    pub ready: Option<bool> = .None
+    pub terminating: Option<bool> = .None
+    pub serving: Option<bool> = .None
+}
+
+pub fn valid_namespace(name: str) -> bool {
+    !name.contains(".") && veriprox.core.valid_dns_name(name) && veriprox.core.to_ascii_lower(name) == name
+}
+
+priv fn service_port(
+    services: Vec<ServiceRecord>, ns: str, name: str, port: PortReference,
+) -> u16 fails { K8sWatchError } {
+    if !valid_namespace(name) || port.number.is_some() == port.name.is_some() {
+        fail .InvalidCompiledConfig { reason: "invalid Service reference" }
+    }
+    for svc in services {
+        if svc.metadata.r#namespace != ns || svc.metadata.name != name { continue }
+        if svc.spec.r#type == "ExternalName" { fail .InvalidCompiledConfig { reason: "ExternalName is not an in-cluster backend" } }
+        for p in svc.spec.ports {
+            if p.protocol != "TCP" || p.port == 0 { continue }
+            if port.number == .Some(p.port) || port.name == .Some(p.name.clone()) { return p.port }
+        }
+    }
+    fail .InvalidCompiledConfig { reason: "Service or selected TCP port is absent" }
+}
+
+/// Slice ports are target ports. Resolve the Service port by its matching
+/// name, including the unnamed single-port case. Never cross a namespace.
+priv fn project_slices(services: Vec<ServiceRecord>, slices: Vec<EndpointSlice>)
+    -> Vec<ServiceEndpoints> fails { K8sWatchError }
+{
+    let result: Vec<ServiceEndpoints> = []
+    for slice in slices {
+        if slice.addressType != "IPv4" && slice.addressType != "IPv6" { continue }
+        let name = slice.metadata.labels.get_cloned("kubernetes.io/service-name") ?? continue
+        let ns = slice.metadata.r#namespace
+        let addresses: Vec<str> = []
+        for ep in slice.endpoints {
+            if ep.conditions.ready != .Some(true) || ep.conditions.terminating == .Some(true) || ep.conditions.serving == .Some(false) { continue }
+            for address in ep.addresses {
+                let ip = std.sys.IpAddr.parse(address) catch { _ => fail .InvalidCompiledConfig { reason: "invalid endpoint address" } }
+                if (ip is .V4(_)) != (slice.addressType == "IPv4") { fail .InvalidCompiledConfig { reason: "EndpointSlice address family mismatch" } }
+                addresses.push(ip.text())
+            }
+        }
+        for svc in services {
+            if svc.metadata.r#namespace != ns || svc.metadata.name != name || svc.spec.r#type == "ExternalName" { continue }
+            for tp in slice.ports {
+                let .Some(port) = tp.port else { continue }
+                if port == 0 || tp.protocol != "TCP" { continue }
+                for sp in svc.spec.ports {
+                    if sp.name != (tp.name ?? "") || sp.protocol != "TCP" { continue }
+                    result.push(ServiceEndpoints {
+                        service_name: name.clone(), r#namespace: ns.clone(), service_port: sp.port,
+                        target_port: port, ready_addresses: addresses.clone(),
+                    })
+                }
+            }
+        }
+    }
+    result
+}
+
+priv fn project_routes(
+    policies: Vec<EdgePolicy>, wafs: Vec<WafPolicy>, services: Vec<ServiceRecord>, ingresses: Vec<Ingress>,
+) -> Vec<EdgePolicy> fails { K8sWatchError } {
+    let out: Vec<EdgePolicy> = []
+    for policy in policies {
+        if policy.spec.targetRef.is_some() { continue }
+        if policy.spec.redirect.is_none() {
+            let _ = service_port(services, policy.metadata.r#namespace, policy.spec.service_name,
+                PortReference { number: .Some(policy.spec.service_port) })?
+        }
+        out.push(policy.clone())
+    }
+    for ing in ingresses {
+        let class = ing.spec.ingressClassName ?? (ing.metadata.annotations.get_cloned("kubernetes.io/ingress.class") ?? "")
+        if class != "veriprox" { continue }
+        let ns = ing.metadata.r#namespace
+        let name = ing.metadata.name
+        let template = EdgePolicySpec { gate: veriprox.core.SecurityGateConfig { r#type: "internal_only" } }
+        let found = false
+        for policy in policies {
+            let .Some(target) = policy.spec.targetRef else { continue }
+            if policy.metadata.r#namespace != ns || target.kind != "Ingress" || target.name != name { continue }
+            if found { fail .InvalidCompiledConfig { reason: "more than one EdgePolicy for Ingress" } }
+            found = true
+            template = policy.spec.clone()
+            for wp in wafs {
+                if wp.metadata.r#namespace == ns && wp.spec.target_policy_name == policy.metadata.name {
+                    if template.wafPolicyRef.is_some() && template.wafPolicyRef != .Some(wp.metadata.name.clone()) {
+                        fail .InvalidCompiledConfig { reason: "conflicting WafPolicy references" }
+                    }
+                    template.wafPolicyRef = .Some(wp.metadata.name.clone())
+                }
+            }
+        }
+        for i in 0..ing.spec.rules.len() {
+            let rule = ing.spec.rules[i]
+            if rule.host.is_empty() { fail .InvalidCompiledConfig { reason: "Ingress requires an explicit host" } }
+            let .Some(http_rule) = rule.http else { continue }
+            for j in 0..http_rule.paths.len() {
+                let path = http_rule.paths[j]
+                let .Some(backend) = path.backend.service else { fail .InvalidCompiledConfig { reason: "Ingress requires a Service backend" } }
+                let port = service_port(services, ns, backend.name, backend.port)?
+                let spec = template.clone()
+                spec.hosts = [rule.host.clone()]
+                spec.service_name = backend.name.clone()
+                spec.service_port = port
+                spec.path_prefixes = []
+                spec.exact_paths = []
+                if path.pathType == "Exact" { spec.exact_paths.push(path.path.clone()) }
+                else if path.pathType == "Prefix" {
+                    let prefix = path.path
+                    if prefix.len() > 1 && prefix.ends_with("/") { spec.path_prefixes.push(prefix[0..prefix.len() - 1].clone()) }
+                    else { spec.path_prefixes.push(prefix.clone()) }
+                } else { fail .InvalidCompiledConfig { reason: "Expected Exact or Prefix Ingress path type" } }
+                out.push(EdgePolicy {
+                    metadata: ObjectMeta { name: "ingress/$name/$i/$j", r#namespace: ns.clone() }, spec,
+                })
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        let left = "${a.metadata.r#namespace}/${a.metadata.name}"
+        let right = "${b.metadata.r#namespace}/${b.metadata.name}"
+        if left < right { .Less } else if left > right { .Greater } else { .Equal }
+    }
+    out
+}

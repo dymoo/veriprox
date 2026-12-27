@@ -1,0 +1,93 @@
+namespace veriprox.server
+
+pub struct ControllerOptions {
+    pub base: str
+    pub ns: str
+    pub credentials: str
+    pub interval_secs: u64
+}
+
+priv fn controller_options(args: CliArgs) -> Option<ControllerOptions> needs { std.sys.Fs } fails { veriprox.io.Error } {
+    if !args.k8s { return .None }
+    let root = args.k8s_credentials_dir
+    if !args.k8s_api.starts_with("https://") || args.k8s_api.contains("@") || args.k8s_api.contains("?")
+        || args.k8s_api.contains("#") || !veriprox.core.valid_authority(args.k8s_api[8..], false)
+        || args.k8s_interval_secs == 0 || args.k8s_interval_secs > 3600 || root.is_empty()
+    { fail .Setup }
+    let ns = args.k8s_namespace.clone()
+    if ns.is_empty() {
+        let raw = std.sys.Fs.read_text("$root/namespace") catch { _ => fail .Setup }
+        ns = raw.trim()
+    }
+    if ns != "*" && !veriprox.k8s.valid_namespace(ns) { fail .Setup }
+    let ca = std.sys.Fs.read("$root/ca.crt") catch { _ => fail .Setup }
+    if ca.is_empty() { fail .Setup }
+    .Some(ControllerOptions {
+        base: args.k8s_api.clone(), ns: if ns == "*" { "" } else { ns },
+        credentials: root.clone(), interval_secs: args.k8s_interval_secs,
+    })
+}
+
+priv layer KubernetesApi(move base: str, move ca: str, move token: std.Redacted<str>): veriprox.k8s.ResourceApi
+    needs { veriprox.io.ClusterHttp }
+{
+    fn get(path: str) -> str fails { veriprox.k8s.K8sWatchError } {
+        veriprox.io.ClusterHttp.list("$base$path", ca, token) catch { _ => fail .ApiRequestFailed {
+            resource: path.clone(), detail: "HTTPS list unavailable",
+        } }
+    }
+}
+
+priv fn reconcile_api(opts: ControllerOptions, base: veriprox.core.ProxyConfig)
+    -> veriprox.k8s.ReconcileReport needs { veriprox.io.ClusterHttp, std.sys.Fs } fails { veriprox.k8s.K8sWatchError }
+{
+    // Re-read on every cycle so projected service account rotation takes effect.
+    let raw = std.sys.Fs.read_text("${opts.credentials}/token") catch {
+        _ => fail .ApiRequestFailed { resource: "token", detail: "service account unavailable" }
+    }
+    let bearer = raw.trim()
+    if bearer.is_empty() { fail .ApiRequestFailed { resource: "token", detail: "empty service account" } }
+    let url = opts.base.clone()
+    let ca = "${opts.credentials}/ca.crt"
+    let token = std.Redacted.new(move bearer)
+    provide { KubernetesApi(move url, move ca, move token) } {
+        veriprox.k8s.reconcile_once(opts.ns, base)?
+    }
+}
+
+priv fn controller_loop(
+    options: Option<ControllerOptions>, base: veriprox.core.ProxyConfig,
+    rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>, t: Traffic, m: ProxyMetrics,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, veriprox.io.ClusterHttp } {
+    let .Some(opts) = options else { return }
+    let failing = false
+    while !t.draining.load(.Acquire) {
+        let ok = false
+        let snapshot = try reconcile_api(opts, base)
+        if t.draining.load(.Acquire) { return }
+        if snapshot is .Ok(report) {
+            let next: Result<u64, veriprox.core.ValidationReport> = std.sync.Shared.with_mutex(rt) { mut st =>
+                if st.router.config == report.config { return Result<u64, veriprox.core.ValidationReport>.Ok(0u64) }
+                st.reload(report.config)
+            }
+            if next is .Ok(gen) {
+                if gen > 0 {
+                    t.publish(rt)
+                    m.reloaded(true, gen)
+                }
+                ok = true
+                t.ready.store(true, .Release)
+            }
+        }
+        if !ok {
+            m.k8s_reconcile_errors_total.inc()
+            m.reloaded(false, 0)
+            if !failing { std.sys.Stdio.eprintln(r#"{"event":"kubernetes_rejected","action":"keep_previous"}"#) }
+        } else if failing { std.sys.Stdio.eprintln(r#"{"event":"kubernetes_recovered"}"#) }
+        failing = !ok
+        for _ in 0..opts.interval_secs * 10 {
+            if t.draining.load(.Acquire) { return }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+    }
+}

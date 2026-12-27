@@ -27,6 +27,21 @@ pub struct CliArgs {
     @cli.Command(help: "Transport peer IP for route explanation", default: "127.0.0.1")
     pub explain_peer: str
 
+    @cli.Command(help: "Reconcile Kubernetes resources while serving")
+    pub k8s: bool = false
+
+    @cli.Command(help: "Seconds between Kubernetes API snapshots", default: "5")
+    pub k8s_interval_secs: u64 = 5
+
+    @cli.Command(help: "Controller namespace, defaults to the service-account namespace. Use * to opt in to all")
+    pub k8s_namespace: str = ""
+
+    @cli.Command(help: "Kubernetes HTTPS base URL", default: "https://kubernetes.default.svc")
+    pub k8s_api: str = "https://kubernetes.default.svc"
+
+    @cli.Command(help: "Directory containing token, ca.crt and namespace", default: "/var/run/secrets/kubernetes.io/serviceaccount")
+    pub k8s_credentials_dir: str = "/var/run/secrets/kubernetes.io/serviceaccount"
+
     @cli.Command(help: "Run live reverse proxy server")
     pub serve: bool
 }
@@ -112,12 +127,13 @@ pub fn run_cli_command(args: CliArgs) -> u8
 
 /// Binary entry point (`veriprox.server.main`).
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, veriprox.io.Native, quic.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, veriprox.io.Native, quic.Native, veriprox.io.ClusterHttp.Live } {
         let args = cli.parse<CliArgs>(std.os.args()) catch {
             u => return cli.report(u)
         }
 
-        if !args.serve {
+        if args.config.is_empty() { args.config = std.sys.Env.var("VERIPROX_CONFIG") ?? "" }
+        if !args.serve && (!args.k8s || args.validate || args.schema || args.k8s_crds) {
             return run_cli_command(args)
         }
 
@@ -143,6 +159,10 @@ pub fn main() -> u8 {
             }
         }
 
+        let controller = controller_options(args) catch { _ => {
+            std.sys.Stdio.eprintln("veriprox: invalid controller configuration or missing service-account files")
+            return 2
+        } }
         let sip_key = std.crypto.SipKey.random() catch { _ => {
             std.sys.Stdio.eprintln("veriprox: system entropy unavailable")
             return 1
@@ -150,7 +170,7 @@ pub fn main() -> u8 {
         // The active configuration controls emission for each request,
         // including a PATCH that turns logging on after startup.
         provide { AuditSink.Stderr } {
-            run_server(cfg, sip_key) catch {
+            run_server(cfg, sip_key, controller) catch {
                 veriprox.core.RouterCompileError.InvalidCidr { cidr } => { std.sys.Stdio.eprintln("invalid cidr: $cidr"); return 1 }
                 veriprox.core.RouterCompileError.InvalidConfig { reason } => { std.sys.Stdio.eprintln("invalid config: $reason"); return 1 }
                 veriprox.io.Error.Bind => { std.sys.Stdio.eprintln("listener bind failed"); return 1 }

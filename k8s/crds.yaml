@@ -4,274 +4,170 @@ metadata:
   name: edgepolicies.veriprox.io
 spec:
   group: veriprox.io
-  names:
-    categories: []
-    kind: EdgePolicy
-    plural: edgepolicies
-    shortNames:
-    - epol
-    singular: edgepolicy
   scope: Namespaced
+  names:
+    plural: edgepolicies
+    singular: edgepolicy
+    kind: EdgePolicy
+    shortNames:
+    - vpep
   versions:
-  - additionalPrinterColumns: []
-    name: v1alpha1
+  - name: v1alpha1
+    served: true
+    storage: true
     schema:
       openAPIV3Schema:
-        description: Auto-generated derived type for EdgePolicySpec via `CustomResource`
+        type: object
+        required:
+        - spec
         properties:
+          apiVersion:
+            type: string
+          kind:
+            type: string
+          metadata:
+            type: object
           spec:
-            description: Strictly typed Kubernetes CRD (`veriprox.io/v1alpha1`, kind `EdgePolicy`) attaching zero-trust security gates, pinned mTLS upstream policy, path/method allowlists, identity-header scrubbing, and response headers to a Gateway API `HTTPRoute` or `Ingress`.
+            type: object
             properties:
-              allowedMethods:
-                default: []
-                description: Explicitly allowed HTTP methods (empty = all standard methods).
-                items:
-                  type: string
-                type: array
-              denyPaths:
-                default: []
-                description: Explicitly denied path prefixes (always override allowlists).
-                items:
-                  type: string
-                type: array
-              gate:
-                description: Zero-trust security gate (`public`, `owner_only`, `internal_only`, `tunnel_only`, `access_gated`).
-                properties:
-                  audTags:
-                    default: []
-                    description: Allowed Cloudflare Access AUD tags (required when `mode == "access_gated"`).
-                    items:
-                      type: string
-                    type: array
-                  mode:
-                    description: 'Gate mode: `"public"`, `"owner_only"`, `"internal_only"`, `"tunnel_only"`, or `"access_gated"`.'
-                    type: string
-                  requireTunnel:
-                    default: true
-                    description: Require traffic to arrive over native tunnel when `mode == "access_gated"`.
-                    type: boolean
-                  teamName:
-                    description: Cloudflare Access team name (required when `mode == "access_gated"`).
-                    nullable: true
-                    type: string
-                required:
-                - mode
-                type: object
-              logPolicy:
-                additionalProperties: false
-                description: Optional per-route structured logging policy.
-                nullable: true
-                properties:
-                  drop_healthcheck_2xx:
-                    default: true
-                    type: boolean
-                  enabled:
-                    default: true
-                    type: boolean
-                type: object
-              mcp:
-                additionalProperties: false
-                description: Optional per-route MCP / JSON-RPC / LLM layer-7 policy.
-                nullable: true
-                properties:
-                  allowed_jsonrpc_methods:
-                    default: []
-                    description: Allowed JSON-RPC 2.0 methods (e.g. `["initialize", "tools/list", "tools/call"]`).
-                    items:
-                      type: string
-                    type: array
-                  allowed_tools:
-                    default: []
-                    description: Allowed MCP tool names (`params.name`). Empty = any non-denied tool.
-                    items:
-                      type: string
-                    type: array
-                  denied_tools:
-                    default: []
-                    description: Explicitly denied MCP tool names (always override `allowed_tools`).
-                    items:
-                      type: string
-                    type: array
-                  enabled:
-                    default: false
-                    type: boolean
-                  max_prompt_bytes:
-                    description: Maximum prompt/request body bytes allowed on LLM/MCP endpoints.
-                    format: uint
-                    minimum: 0.0
-                    nullable: true
-                    type: integer
-                type: object
-              overrideHost:
-                description: Optional upstream `Host` header override.
-                nullable: true
-                type: string
-              preserveOriginalHostHeader:
-                description: Optional header name to preserve the client's original `Host`.
-                nullable: true
-                type: string
-              requireHostEqSni:
-                default: true
-                description: Enforce HTTP `Host == TLS SNI`.
-                type: boolean
-              responseHeaders:
-                additionalProperties:
-                  type: string
-                default: {}
-                description: Extra security headers appended to responses.
-                type: object
-              swarm:
-                additionalProperties: false
-                description: Optional per-route anti-agent-swarm protection policy.
-                nullable: true
-                properties:
-                  enabled:
-                    default: false
-                    type: boolean
-                  global_anomaly_error_ratio_pct:
-                    description: Trigger automatic Swarm Defense Mode when aggregate route error ratio >= N% (e.g. 50).
-                    format: uint32
-                    minimum: 0.0
-                    nullable: true
-                    type: integer
-                  loop_detect_max_repeats:
-                    description: Block stuck agent retry loops sending identical `(method, path, body)` > N times in window.
-                    format: uint32
-                    minimum: 0.0
-                    nullable: true
-                    type: integer
-                  mask_errors_under_pressure:
-                    default: true
-                    description: Mask upstream 4xx/5xx details with uniform minimal JSON under swarm pressure.
-                    type: boolean
-                  max_in_flight:
-                    description: Hard per-route max concurrent in-flight upstream requests.
-                    format: uint32
-                    minimum: 0.0
-                    nullable: true
-                    type: integer
-                  max_principal_in_flight:
-                    description: Hard per-principal (Access sub / bearer / JA4 / IP) max concurrent in-flight requests.
-                    format: uint32
-                    minimum: 0.0
-                    nullable: true
-                    type: integer
-                  principal_budget_per_window:
-                    description: Rolling cost-weighted budget per principal per window.
-                    format: uint32
-                    minimum: 0.0
-                    nullable: true
-                    type: integer
-                  request_cost:
-                    default: 1
-                    description: Base cost weight per request (default 1; e.g. 50 for LLM inference).
-                    format: uint32
-                    minimum: 0.0
-                    type: integer
-                  tarpit_delay_ms:
-                    description: Bounded adaptive tarpit delay (ms, capped at 2000) applied to hot/swarm clusters.
-                    format: uint64
-                    minimum: 0.0
-                    nullable: true
-                    type: integer
-                  trap_paths:
-                    default: []
-                    description: Honeypot trap paths that immediately abort and poison the caller's JA4/subnet cluster.
-                    items:
-                      type: string
-                    type: array
-                  window_secs:
-                    default: 60
-                    description: Rolling budget & anomaly window duration in seconds (default 60).
-                    format: uint64
-                    minimum: 0.0
-                    type: integer
-                type: object
               targetRef:
-                description: Target route or Ingress name in the same namespace.
+                type: object
                 properties:
                   kind:
-                    description: Target kind (`"HTTPRoute"`, `"GRPCRoute"`, or `"Ingress"`).
                     type: string
+                    enum:
+                    - Ingress
                   name:
-                    description: Target object name in the same namespace.
                     type: string
                 required:
                 - kind
                 - name
-                type: object
-              upstreamHealth:
-                additionalProperties: false
-                description: Optional active upstream health checks & sticky session cookie.
-                nullable: true
-                properties:
-                  fail_duration_secs:
-                    default: 30
-                    description: Passive outlier ejection duration in seconds after upstream error (default 30).
-                    format: uint64
-                    minimum: 0.0
-                    type: integer
-                  health_interval_secs:
-                    default: 15
-                    description: Active probe interval in seconds (default 15).
-                    format: uint64
-                    minimum: 0.0
-                    type: integer
-                  health_uri:
-                    description: Active health check URI path (e.g., `"/healthz"`).
-                    nullable: true
-                    type: string
-                  sticky_cookie:
-                    description: Optional sticky session cookie name for multi-node stateful upstreams.
-                    nullable: true
-                    type: string
-                type: object
-              upstreamMtls:
-                additionalProperties: false
-                description: Optional pinned mTLS configuration to the upstream backend.
-                nullable: true
-                properties:
-                  client_cert_pem_path:
-                    description: PEM file path for the client leaf certificate.
-                    type: string
-                  client_key_pem_path:
-                    description: PEM file path for the client leaf private key.
-                    type: string
-                  enforce_host_eq_sni:
-                    default: true
-                    description: Enforce upstream HTTP `Host == TLS SNI`.
-                    type: boolean
-                  require_exact_san:
-                    default: true
-                    description: 'Must be true: exact SAN verification is always enforced (never insecure skip verify).'
-                    type: boolean
-                  server_ca_pem_path:
-                    description: PEM file path for the pinned per-origin server issuing CA.
-                    type: string
-                  server_name:
-                    description: Exact TLS SNI and expected certificate DNS SAN.
-                    type: string
-                required:
-                - client_cert_pem_path
-                - client_key_pem_path
-                - server_ca_pem_path
-                - server_name
-                type: object
               wafPolicyRef:
-                description: Optional reference to a `WafPolicy` in the same namespace.
-                nullable: true
                 type: string
+              hosts:
+                type: array
+                items:
+                  type: string
+              exact_paths:
+                type: array
+                items:
+                  type: string
+              path_prefixes:
+                type: array
+                items:
+                  type: string
+              deny_paths:
+                type: array
+                items:
+                  type: string
+              denyPaths:
+                type: array
+                items:
+                  type: string
+              methods:
+                type: array
+                items:
+                  type: string
+              allowedMethods:
+                type: array
+                items:
+                  type: string
+              gate:
+                type: object
+                properties:
+                  type:
+                    type: string
+                    enum:
+                    - public
+                    - internal_only
+                    - owner_only
+                    - tunnel_only
+                    - access_gated
+                  mode:
+                    type: string
+                    enum:
+                    - public
+                    - internal_only
+                    - owner_only
+                    - tunnel_only
+                    - access_gated
+                  team_name:
+                    type: string
+                  teamName:
+                    type: string
+                  aud_tags:
+                    type: array
+                    items:
+                      type: string
+                  audTags:
+                    type: array
+                    items:
+                      type: string
+                  require_tunnel:
+                    type: boolean
+                  requireTunnel:
+                    type: boolean
+                oneOf:
+                - required:
+                  - type
+                - required:
+                  - mode
+              require_host_eq_sni:
+                type: boolean
+              requireHostEqSni:
+                type: boolean
+              scrub_identity_headers:
+                type: boolean
+              scrubIdentityHeaders:
+                type: boolean
+              service_name:
+                type: string
+              service_port:
+                type: integer
+                minimum: 0
+                maximum: 65535
+              keepalive:
+                type: boolean
+              flush_immediately:
+                type: boolean
+              health_check_path:
+                type: string
+              response_headers:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name:
+                      type: string
+                    value:
+                      type: string
+                  required:
+                  - name
+                  - value
+              responseHeaders:
+                type: object
+                additionalProperties:
+                  type: string
+              redirect:
+                type: object
+                properties:
+                  status:
+                    type: integer
+                    minimum: 0
+                    maximum: 65535
+                  target:
+                    type: string
+                  preserve_path_query:
+                    type: boolean
+                required:
+                - target
+            oneOf:
+            - required:
+              - targetRef
+            - required:
+              - hosts
             required:
             - gate
-            - targetRef
-            type: object
-        required:
-        - spec
-        title: EdgePolicy
-        type: object
-    served: true
-    storage: true
-    subresources: {}
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
@@ -279,99 +175,200 @@ metadata:
   name: wafpolicies.veriprox.io
 spec:
   group: veriprox.io
-  names:
-    categories: []
-    kind: WafPolicy
-    plural: wafpolicies
-    shortNames:
-    - wpol
-    singular: wafpolicy
   scope: Namespaced
+  names:
+    plural: wafpolicies
+    singular: wafpolicy
+    kind: WafPolicy
+    shortNames:
+    - vpwp
   versions:
-  - additionalPrinterColumns: []
-    name: v1alpha1
+  - name: v1alpha1
+    served: true
+    storage: true
     schema:
       openAPIV3Schema:
-        description: Auto-generated derived type for WafPolicySpec via `CustomResource`
+        type: object
+        required:
+        - spec
         properties:
+          apiVersion:
+            type: string
+          kind:
+            type: string
+          metadata:
+            type: object
           spec:
-            description: Strictly typed Kubernetes CRD (`veriprox.io/v1alpha1`, kind `WafPolicy`) configuring Day-0 O(n) WAF mode and positive-security API schema constraints.
+            type: object
             properties:
+              target_policy_name:
+                type: string
               enabled:
-                default: true
                 type: boolean
               mode:
-                enum:
-                - allow
-                - shadow_log
-                - throttle
-                - block
-                - abort
-                nullable: true
                 type: string
               schema:
-                additionalProperties: false
-                nullable: true
+                type: object
                 properties:
                   allowed_content_types:
-                    default: []
-                    description: Allowed `Content-Type` media prefixes (e.g. `["application/json"]`).
+                    type: array
                     items:
                       type: string
-                    type: array
-                  block_proto_pollution:
-                    default: true
-                    description: Reject `__proto__`, `constructor`, and `prototype` keys in JSON payloads.
-                    type: boolean
-                  max_body_bytes:
-                    description: Per-route body byte cap (tighter than global limit).
-                    format: uint
-                    minimum: 0.0
-                    nullable: true
-                    type: integer
                   max_json_depth:
-                    description: Maximum JSON nesting depth (blocks JSON bombs).
-                    format: uint
-                    minimum: 0.0
-                    nullable: true
                     type: integer
+                    minimum: 0
                   max_json_keys:
-                    description: Maximum total JSON object keys across the payload.
-                    format: uint
-                    minimum: 0.0
-                    nullable: true
                     type: integer
+                    minimum: 0
+                  max_body_bytes:
+                    type: integer
+                    minimum: 0
+                  block_proto_pollution:
+                    type: boolean
+                  reject_duplicate_query_params:
+                    type: boolean
+                  required_headers:
+                    type: array
+                    items:
+                      type: string
                   query_param_types:
+                    type: object
                     additionalProperties:
+                      type: string
                       enum:
                       - string
                       - int
                       - bool
                       - uuid
                       - alphanumeric
-                      type: string
-                    default: {}
-                    description: Strict query parameter type expectations.
-                    type: object
-                  reject_duplicate_query_params:
-                    default: true
-                    description: Reject duplicate query parameter keys (prevents HTTP Parameter Pollution).
+              mcp:
+                type: object
+                properties:
+                  enabled:
                     type: boolean
-                  required_headers:
-                    default: []
-                    description: Headers that must be present and non-empty.
+                  allowed_jsonrpc_methods:
+                    type: array
                     items:
                       type: string
+                  max_prompt_bytes:
+                    type: integer
+                    minimum: 0
+                  allowed_tools:
                     type: array
+                    items:
+                      type: string
+                  denied_tools:
+                    type: array
+                    items:
+                      type: string
+                  max_body_bytes:
+                    type: integer
+                    minimum: 0
+              waf:
                 type: object
-            type: object
-        required:
-        - spec
-        title: WafPolicy
-        type: object
-    served: true
-    storage: true
-    subresources: {}
+                properties:
+                  enabled:
+                    type: boolean
+                  mode:
+                    type: string
+                    enum:
+                    - allow
+                    - shadow_log
+                    - throttle
+                    - block
+                    - abort
+                  schema:
+                    type: object
+                    properties:
+                      allowed_content_types:
+                        type: array
+                        items:
+                          type: string
+                      max_json_depth:
+                        type: integer
+                        minimum: 0
+                      max_json_keys:
+                        type: integer
+                        minimum: 0
+                      max_body_bytes:
+                        type: integer
+                        minimum: 0
+                      block_proto_pollution:
+                        type: boolean
+                      reject_duplicate_query_params:
+                        type: boolean
+                      required_headers:
+                        type: array
+                        items:
+                          type: string
+                      query_param_types:
+                        type: object
+                        additionalProperties:
+                          type: string
+                          enum:
+                          - string
+                          - int
+                          - bool
+                          - uuid
+                          - alphanumeric
+              swarm:
+                type: object
+                properties:
+                  enabled:
+                    type: boolean
+                  max_in_flight:
+                    type: integer
+                    minimum: 0
+                  max_principal_in_flight:
+                    type: integer
+                    minimum: 0
+                  request_cost:
+                    type: integer
+                    minimum: 0
+                  principal_budget_per_window:
+                    type: integer
+                    minimum: 0
+                  window_secs:
+                    type: integer
+                    minimum: 0
+                  loop_detect_max_repeats:
+                    type: integer
+                    minimum: 0
+                  global_anomaly_error_ratio_pct:
+                    type: integer
+                    minimum: 0
+                  trap_paths:
+                    type: array
+                    items:
+                      type: string
+                  mask_errors_under_pressure:
+                    type: boolean
+                  tarpit_delay_ms:
+                    type: integer
+                    minimum: 0
+                  mcp:
+                    type: object
+                    properties:
+                      enabled:
+                        type: boolean
+                      allowed_jsonrpc_methods:
+                        type: array
+                        items:
+                          type: string
+                      max_prompt_bytes:
+                        type: integer
+                        minimum: 0
+                      allowed_tools:
+                        type: array
+                        items:
+                          type: string
+                      denied_tools:
+                        type: array
+                        items:
+                          type: string
+                      max_body_bytes:
+                        type: integer
+                        minimum: 0
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
@@ -379,62 +376,75 @@ metadata:
   name: tunnelroutes.veriprox.io
 spec:
   group: veriprox.io
-  names:
-    categories: []
-    kind: TunnelRoute
-    plural: tunnelroutes
-    shortNames:
-    - troute
-    singular: tunnelroute
   scope: Namespaced
+  names:
+    plural: tunnelroutes
+    singular: tunnelroute
+    kind: TunnelRoute
+    shortNames:
+    - vptr
   versions:
-  - additionalPrinterColumns: []
-    name: v1alpha1
-    schema:
-      openAPIV3Schema:
-        description: Auto-generated derived type for TunnelRouteSpec via `CustomResource`
-        properties:
-          spec:
-            description: Strictly typed Kubernetes CRD (`veriprox.io/v1alpha1`, kind `TunnelRoute`) declaring native outbound Cloudflare Tunnel connectors and private hostname routes directly in K8s.
-            properties:
-              accountTag:
-                description: Cloudflare Account tag.
-                type: string
-              haConnections:
-                default: 4
-                description: Number of HA connections to edge.
-                format: uint8
-                minimum: 0.0
-                type: integer
-              privateHostnames:
-                default: []
-                description: Private hostnames (e.g., internal MCP/service routes) exposed over this tunnel.
-                items:
-                  type: string
-                type: array
-              transport:
-                default: quic
-                description: Transport (`"quic"` or `"http2"`).
-                type: string
-              tunnelId:
-                description: Cloudflare Tunnel UUID.
-                type: string
-              tunnelName:
-                description: Logical tunnel connector name.
-                type: string
-              tunnelSecretEnv:
-                description: Environment variable name (injected from a K8s Secret) holding the tunnel secret.
-                type: string
-            required:
-            - accountTag
-            - tunnelId
-            - tunnelName
-            - tunnelSecretEnv
-            type: object
-        required:
-        - spec
-        title: TunnelRoute
-        type: object
+  - name: v1alpha1
     served: true
     storage: true
-    subresources: {}
+    schema:
+      openAPIV3Schema:
+        type: object
+        required:
+        - spec
+        properties:
+          apiVersion:
+            type: string
+          kind:
+            type: string
+          metadata:
+            type: object
+          spec:
+            type: object
+            properties:
+              tunnel_name:
+                type: string
+              tunnelName:
+                type: string
+              tunnel_id:
+                type: string
+              tunnelId:
+                type: string
+              account_tag:
+                type: string
+              accountTag:
+                type: string
+              tunnel_secret_env:
+                type: string
+              tunnelSecretEnv:
+                type: string
+              transport:
+                type: string
+                enum:
+                - quic
+                - http2
+              ha_connections:
+                type: integer
+                minimum: 0
+              haConnections:
+                type: integer
+                minimum: 0
+              private_hostnames:
+                type: array
+                items:
+                  type: string
+              privateHostnames:
+                type: array
+                items:
+                  type: string
+            allOf:
+            - oneOf:
+              - required:
+                - tunnel_name
+              - required:
+                - tunnelName
+            - oneOf:
+              - required:
+                - tunnel_id
+              - required:
+                - tunnelId

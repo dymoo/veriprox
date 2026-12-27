@@ -28,3 +28,13 @@ pub fn post_json(url: str, json: str) -> bool needs { Native } {
 pub fn verify_signature(ec: bool, first: [u8], second: [u8], message: [u8], sig: [u8]) -> bool needs { Native } {
     Native.verify(if ec { 1 } else { 0 }, first, second, message, sig) == 1
 }
+
+pub shareable service ClusterHttp {
+    fn list(url: str, ca: str, bearer: std.Redacted<str>) -> str fails { Error }
+}
+
+pub layer ClusterHttp.Live: ClusterHttp needs { Native } {
+    fn list(url: str, ca: str, bearer: std.Redacted<str>) -> str fails { Error } {
+        get_json(url, ca, bearer, 8388608)?
+    }
+}

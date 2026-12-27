@@ -117,8 +117,8 @@ priv fn run_worker(
     }
 }
 
-pub fn run_server(cfg: veriprox.core.ProxyConfig, sip_key: std.crypto.SipKey)
-    needs { veriprox.io.Native, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Random, quic.Native, std.sys.Signals, std.tasks.Tasks, AuditSink }
+pub fn run_server(cfg: veriprox.core.ProxyConfig, sip_key: std.crypto.SipKey, controller: Option<ControllerOptions>)
+    needs { veriprox.io.Native, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Random, quic.Native, veriprox.io.ClusterHttp, std.sys.Signals, std.tasks.Tasks, AuditSink }
     fails { veriprox.core.RouterCompileError, sketch.Error, metrics.Error, veriprox.io.Error, std.sys.IoError }
 {
     veriprox.io.init()?
@@ -129,6 +129,7 @@ pub fn run_server(cfg: veriprox.core.ProxyConfig, sip_key: std.crypto.SipKey)
     defer m.close()
     let traffic = Traffic.new(cfg.waf, sip_key)?
     defer traffic.close()
+    traffic.ready.store(controller.is_none(), .Release)
     let identity: Option<ServerIdentity> = match cfg.listeners.https {
         .Some(h) => .Some(load_identity(h)?)
         .None => .None
@@ -190,6 +191,7 @@ pub fn run_server(cfg: veriprox.core.ProxyConfig, sip_key: std.crypto.SipKey)
         let c = fork { serve_control(admin, false, rt, traffic, m) }
         let d = fork { serve_control(exporter, true, rt, traffic, m) }
         let e = fork { probe_loop(rt, traffic, m) }
+        let kube = fork { controller_loop(controller, cfg, rt, traffic, m) }
         let logs = fork { send_logs(traffic, m, cfg.observability.loki_push_url) }
         loop {
             let event = std.sys.Signals.wait(signals, .Some(250000000)) catch { _ => break }
@@ -205,6 +207,7 @@ pub fn run_server(cfg: veriprox.core.ProxyConfig, sip_key: std.crypto.SipKey)
         std.tasks.Task.join_ok(move c)
         std.tasks.Task.join_ok(move d)
         std.tasks.Task.join_ok(move e)
+        std.tasks.Task.join_ok(move kube)
         tasks.drain_with { move task => std.tasks.Task.join_ok(move task) }
         traffic.logs.close()
         std.tasks.Task.join_ok(move logs)
