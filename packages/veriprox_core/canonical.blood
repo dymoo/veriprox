@@ -1,0 +1,214 @@
+namespace veriprox.core
+
+/// Anti-evasion front-gate rejections raised before routing or WAF inspection.
+@derive(Copy, Eq, Show)
+pub enum EvasionError {
+    EmptyTarget
+    MissingLeadingSlash
+    TargetTooLong
+    NullByte
+    BackslashInPath
+    ControlChar
+    MalformedPercentEncoding
+    DoubleEncodingDetected
+    EncodedPathSeparator
+    PathTraversalEscape
+    InvalidUtf8
+}
+
+/// Canonicalized request target separated into normalized path and query pairs.
+@derive(Eq, Show)
+pub struct CanonicalTarget {
+    pub path: str
+    pub raw_query: str
+    pub query_params: Vec<HeaderPair>
+    pub has_duplicate_query_keys: bool
+}
+
+pub const MAX_TARGET_LEN: u64 = 8192
+
+/// Single-pass `O(n)` bounded anti-evasion canonicalizer.
+///
+/// Mirrors `Veriprox.Canonical` in Lean 4 (`proofs/Veriprox/Canonical.lean`):
+/// - Rejects NUL (`\0` / `%00`), backslashes (`\` / `%5c`), and ASCII CTLs.
+/// - Rejects malformed `%` sequences and double-encoding (`%25xx`).
+/// - Rejects encoded path separators (`%2f` / `%2F`) and root-escaping `..` traversal.
+/// - Normalizes repeated slashes (`//`) and `.` / safe `..` segments into a canonical
+///   path that is guaranteed to begin with `'/'` and contain no `".."` segments.
+pub fn canonicalize_target(raw_target: str) -> CanonicalTarget fails { EvasionError }
+    ensures { r => r.path.len() >= 1 && r.path.byte(0) == '/' }
+{
+    if raw_target.len() == 0 { fail .EmptyTarget }
+    if raw_target.len() > MAX_TARGET_LEN { fail .TargetTooLong }
+    if raw_target.byte(0) != '/' { fail .MissingLeadingSlash }
+
+    // Split path vs query on first '?' (reject '#' fragments or strip? reject raw CTLs across both)
+    let q_pos: Option<u64> = .None
+    for i in 0..raw_target.len() {
+        let b = raw_target.byte(i)
+        if b == 0 { fail .NullByte }
+        if b < 0x20 || b == 0x7f { fail .ControlChar }
+        if b == '?' && q_pos.is_none() {
+            q_pos = .Some(i)
+        }
+    }
+
+    let path_end = q_pos ?? raw_target.len()
+    let raw_path_view: view str = raw_target[0..path_end]
+    let raw_query: str = if path_end < raw_target.len() {
+        raw_target[path_end + 1..].clone()
+    } else {
+        ""
+    }
+
+    // Pass 1: single-pass percent decode of path with strict anti-evasion checks
+    let decoded: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_path_view.len())
+    let i: u64 = 0
+    while i < raw_path_view.len() {
+        let b = raw_path_view.byte(i)
+        if b == '\\' { fail .BackslashInPath }
+        if b == '%' {
+            if i + 2 >= raw_path_view.len() { fail .MalformedPercentEncoding }
+            let hi = hex_nibble(raw_path_view.byte(i + 1)) ?? fail .MalformedPercentEncoding
+            let lo = hex_nibble(raw_path_view.byte(i + 2)) ?? fail .MalformedPercentEncoding
+            let byte_val: u8 = (hi << 4) | lo
+
+            if byte_val == 0 { fail .NullByte }
+            if byte_val < 0x20 || byte_val == 0x7f { fail .ControlChar }
+            if byte_val == '\\' { fail .BackslashInPath }
+            if byte_val == '/' { fail .EncodedPathSeparator }
+
+            // Double-encoding check: `%25` followed by two hex digits
+            if byte_val == '%' {
+                if i + 4 < raw_path_view.len()
+                    && hex_nibble(raw_path_view.byte(i + 3)).is_some()
+                    && hex_nibble(raw_path_view.byte(i + 4)).is_some()
+                {
+                    fail .DoubleEncodingDetected
+                }
+            }
+            decoded.push_byte(byte_val)
+            i += 3
+        } else {
+            decoded.push_byte(b)
+            i += 1
+        }
+    }
+
+    let decoded_str = decoded.to_str() catch { _ => fail .InvalidUtf8 }
+
+    // Pass 2: normalize segments (`/./`, `//`, reject any `..` escaping root or encoded `..`)
+    let segments: Vec<str> = []
+    let seg_start: u64 = 1
+    let idx: u64 = 1
+    while idx <= decoded_str.len() {
+        let at_end = idx == decoded_str.len()
+        if at_end || decoded_str.byte(idx) == '/' {
+            if idx > seg_start {
+                let seg: view str = decoded_str[seg_start..idx]
+                if seg == "." {
+                    // drop no-op segment
+                } else if seg == ".." {
+                    // Any `..` after decoding is treated strictly: fail closed if it would escape
+                    // OR even any `..` in HTTP request target (zero-trust allowlist safety)
+                    fail .PathTraversalEscape
+                } else {
+                    segments.push(seg.to_owned())
+                }
+            }
+            seg_start = idx + 1
+        }
+        idx += 1
+    }
+
+    // Reconstruct canonical path
+    let norm: std.bytes.Bytes = std.bytes.Bytes.with_capacity(decoded_str.len() + 1)
+    if segments.is_empty() {
+        norm.push_byte('/')
+    } else {
+        for si in 0..segments.len() {
+            norm.push_byte('/')
+            norm.push_str(segments[si])
+        }
+    }
+    let norm_path = norm.to_str() catch { _ => fail .InvalidUtf8 }
+
+    // Parse and anti-evasion-check query string
+    let (query_params, has_dups) = parse_and_check_query(raw_query)?
+
+    CanonicalTarget {
+        path: norm_path,
+        raw_query,
+        query_params,
+        has_duplicate_query_keys: has_dups,
+    }
+}
+
+/// Check query parameters for NUL, double-encoding, and duplicate keys (`parameter smuggling`).
+priv fn parse_and_check_query(raw_query: str) -> (Vec<HeaderPair>, bool) fails { EvasionError } {
+    if raw_query.len() == 0 { return ([], false) }
+    let params: Vec<HeaderPair> = []
+    let seen: Set<str> = Set.new()
+    let has_dups: bool = false
+
+    let start: u64 = 0
+    let idx: u64 = 0
+    while idx <= raw_query.len() {
+        if idx == raw_query.len() || raw_query.byte(idx) == '&' {
+            if idx > start {
+                let eq_pos: Option<u64> = .None
+                for j in start..idx {
+                    if raw_query.byte(j) == '=' {
+                        eq_pos = .Some(j)
+                        break
+                    }
+                }
+                let (k_raw, v_raw): (view str, view str) = match eq_pos {
+                    .Some(ep) => (raw_query[start..ep], raw_query[ep + 1..idx])
+                    .None => (raw_query[start..idx], "")
+                }
+                let k_dec = decode_query_component(k_raw)?
+                let v_dec = decode_query_component(v_raw)?
+                let k_lower = to_ascii_lower(k_dec)
+                if !seen.insert(k_lower) {
+                    has_dups = true
+                }
+                params.push(HeaderPair { name: k_dec, value: v_dec })
+            }
+            start = idx + 1
+        }
+        idx += 1
+    }
+    (params, has_dups)
+}
+
+priv fn decode_query_component(raw: str) -> str fails { EvasionError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else if b == '%' {
+            if i + 2 >= raw.len() { fail .MalformedPercentEncoding }
+            let hi = hex_nibble(raw.byte(i + 1)) ?? fail .MalformedPercentEncoding
+            let lo = hex_nibble(raw.byte(i + 2)) ?? fail .MalformedPercentEncoding
+            let v: u8 = (hi << 4) | lo
+            if v == 0 { fail .NullByte }
+            if v == '%'
+                && i + 4 < raw.len()
+                && hex_nibble(raw.byte(i + 3)).is_some()
+                && hex_nibble(raw.byte(i + 4)).is_some()
+            {
+                fail .DoubleEncodingDetected
+            }
+            out.push_byte(v)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { _ => fail .InvalidUtf8 }
+}

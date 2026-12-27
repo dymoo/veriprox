@@ -1,0 +1,647 @@
+namespace veriprox.core
+
+/// Incoming request metadata passed into the non-bypassable Blood core pipeline.
+@derive(Eq, Show)
+pub struct IncomingRequest {
+    pub method: str
+    pub raw_target: str
+    pub version_minor: u8
+    pub host: str
+    pub headers: Vec<HeaderPair>
+    pub body: Vec<u8>
+    pub peer_ip: str
+    pub sni: Option<str>
+    pub via_tunnel: bool
+    pub verified_access_sub: Option<str>
+    pub tls_hello: Option<TlsClientHello>
+    pub now_ms: u64
+}
+
+/// **Blood Idiom: Sealed `linear struct` capability token proving non-bypassability!**
+///
+/// Because Blood seals construction and destructuring of `linear struct`s to their
+/// home namespace (`veriprox.core`), NO upstream forwarder can construct a
+/// `ForwardPermit` directly. The ONLY way to obtain one is via
+/// `evaluate_request_pipeline(...)`, which strictly executes:
+///   1. Anti-evasion canonicalization
+///   2. Radix routing + deny_paths + method allowlist
+///   3. Host == SNI & zero-trust peer/tunnel/Access-JWT gate
+///   4. Client profiling (TLS JA4 + HTTP JA4H)
+///   5. Day-0 O(n) WAF (prefilter + tokenizers + iterative JSON schema + behavior)
+///   6. Anti-Agent-Swarm shield (trap paths, MCP JSON-RPC, concurrency ceiling, loop breaker, GCRA budget)
+///   7. Mandatory identity-header scrubbing
+///
+/// Furthermore, because `ForwardPermit` is `linear`, the Blood compiler FORBIDS
+/// dropping it silently — every acquired swarm concurrency slot MUST be released
+/// via `ForwardPermit.complete(...)` or `ForwardPermit.abort(...)`!
+pub linear struct ForwardPermit {
+    priv route_index: u64
+    priv route_id: str
+    priv method: str
+    priv canonical_path: str
+    priv raw_query: str
+    priv peer_ip: str
+    priv principal_key: str
+    priv swarm_slot_held: bool
+    priv upstream_endpoints: Vec<str>
+    priv scrubbed_headers: Vec<HeaderPair>
+    priv raw_headers_for_audit: Vec<HeaderPair>
+    priv response_headers: Vec<HeaderPair>
+    priv profile: ClientProfile
+    priv waf_action: WafAction
+    priv waf_score: u32
+    priv swarm_action: SwarmAction
+}
+
+pub fn ForwardPermit.route_id(p: ForwardPermit) -> view str { p.route_id }
+pub fn ForwardPermit.canonical_path(p: ForwardPermit) -> view str { p.canonical_path }
+pub fn ForwardPermit.raw_query(p: ForwardPermit) -> view str { p.raw_query }
+pub fn ForwardPermit.method(p: ForwardPermit) -> view str { p.method }
+pub fn ForwardPermit.upstream_endpoints(p: ForwardPermit) -> [str] { p.upstream_endpoints.view_of() }
+pub fn ForwardPermit.scrubbed_headers(p: ForwardPermit) -> [HeaderPair] { p.scrubbed_headers.view_of() }
+pub fn ForwardPermit.response_headers(p: ForwardPermit) -> [HeaderPair] { p.response_headers.view_of() }
+pub fn ForwardPermit.client_profile(p: ForwardPermit) -> view ClientProfile { p.profile }
+pub fn ForwardPermit.waf_score(p: ForwardPermit) -> u32 { p.waf_score }
+pub fn ForwardPermit.waf_action(p: ForwardPermit) -> WafAction { p.waf_action }
+
+/// Consume a `ForwardPermit` after upstream response completes: releases swarm slot,
+/// records behavioral 4xx & `X-Veriprox-Cost`, and produces a linear `RedactedAuditLog`.
+pub fn ForwardPermit.complete(
+    move permit: ForwardPermit,
+    mut waf_state: WafState,
+    mut swarm: SwarmShield,
+    trust: TrustConfig,
+    status: u16,
+    upstream_cost: u64,
+    latency_us: u64,
+    now_ms: u64,
+) -> RedactedAuditLog {
+    let ForwardPermit {
+        route_index: _,
+        route_id,
+        method,
+        canonical_path,
+        raw_query,
+        peer_ip,
+        principal_key,
+        swarm_slot_held,
+        upstream_endpoints: _,
+        scrubbed_headers: _,
+        raw_headers_for_audit,
+        response_headers: _,
+        profile,
+        waf_action,
+        waf_score,
+        swarm_action,
+    } = permit
+
+    waf_state.record_outcome(peer_ip, status, waf_score > 0, now_ms)
+    swarm.release_and_charge(route_id, principal_key, swarm_slot_held, status, upstream_cost)
+
+    RedactedAuditLog.build(
+        now_ms,
+        route_id,
+        method,
+        canonical_path,
+        raw_query,
+        status,
+        peer_ip,
+        profile.client_class,
+        profile.ja4,
+        profile.ja4h,
+        waf_action.as_str(),
+        waf_score,
+        swarm_action.as_str(),
+        latency_us,
+        raw_headers_for_audit,
+        trust,
+    )
+}
+
+/// Consume a `ForwardPermit` when upstream fails/times out (ensuring zero slot leaks).
+pub fn ForwardPermit.abort(
+    move permit: ForwardPermit,
+    mut waf_state: WafState,
+    mut swarm: SwarmShield,
+    trust: TrustConfig,
+    status: u16,
+    latency_us: u64,
+    now_ms: u64,
+) -> RedactedAuditLog {
+    permit.complete(mut waf_state, mut swarm, trust, status, 0, latency_us, now_ms)
+}
+
+/// Non-forward pipeline outcome kind (`Redirect`, `Reject`, or `Abort`).
+@derive(Copy, Eq, Show)
+pub enum RejectionKind {
+    Redirect
+    Reject
+    Abort
+}
+
+/// Linear non-forward decision carrying the mandatory `RedactedAuditLog`.
+/// Linearity guarantees every rejected/redirected/aborted request emits or
+/// explicitly suppresses its redacted audit record before scope exit.
+pub linear struct PipelineRejection {
+    priv kind: RejectionKind
+    priv status: u16
+    priv location: str
+    priv reason: str
+    priv headers: Vec<HeaderPair>
+    priv tarpit_ms: u64
+    priv retry_after_secs: u64
+    priv mask_error: bool
+    priv audit: RedactedAuditLog
+}
+
+pub fn PipelineRejection.kind(r: PipelineRejection) -> RejectionKind { r.kind }
+pub fn PipelineRejection.status(r: PipelineRejection) -> u16 { r.status }
+pub fn PipelineRejection.location(r: PipelineRejection) -> view str { r.location }
+pub fn PipelineRejection.reason(r: PipelineRejection) -> view str { r.reason }
+pub fn PipelineRejection.headers(r: PipelineRejection) -> [HeaderPair] { r.headers.view_of() }
+pub fn PipelineRejection.tarpit_ms(r: PipelineRejection) -> u64 { r.tarpit_ms }
+pub fn PipelineRejection.retry_after_secs(r: PipelineRejection) -> u64 { r.retry_after_secs }
+pub fn PipelineRejection.mask_error(r: PipelineRejection) -> bool { r.mask_error }
+
+/// Consume `PipelineRejection` and extract its linear `RedactedAuditLog`.
+pub fn PipelineRejection.into_audit(move r: PipelineRejection) -> RedactedAuditLog {
+    let PipelineRejection {
+        kind: _,
+        status: _,
+        location: _,
+        reason: _,
+        headers: _,
+        tarpit_ms: _,
+        retry_after_secs: _,
+        mask_error: _,
+        audit,
+    } = r
+    audit
+}
+
+/// Non-bypassable request evaluation pipeline.
+/// The sole producer of `ForwardPermit` in the entire workspace:
+/// - `.Ok(permit: ForwardPermit)`: passed all security, WAF, swarm, and scrubbing stages
+/// - `.Err(rej: PipelineRejection)`: redirected, rejected, or aborted (carrying `RedactedAuditLog`)
+pub fn evaluate_request_pipeline(
+    router: CompiledRouter,
+    mut waf_state: WafState,
+    mut swarm: SwarmShield,
+    req: IncomingRequest,
+) -> Result<ForwardPermit, PipelineRejection> {
+    let profile = profile_client(req.method, req.version_minor, req.headers, req.tls_hello)
+
+    // Stage 1: Anti-evasion single-pass canonicalizer
+    let canon = match try canonicalize_target(req.raw_target) {
+        .Ok(c) => c
+        .Err(e) => {
+            waf_state.record_outcome(req.peer_ip, 400, true, req.now_ms)
+            let audit = RedactedAuditLog.build(
+                req.now_ms,
+                "_none",
+                req.method,
+                req.raw_target,
+                "",
+                400,
+                req.peer_ip,
+                profile.client_class,
+                profile.ja4,
+                profile.ja4h,
+                "block",
+                100,
+                "allow",
+                0,
+                req.headers,
+                router.config.trust,
+            )
+            return .Err(PipelineRejection {
+                kind: .Reject,
+                status: 400,
+                location: "",
+                reason: "anti-evasion rejected target: $e",
+                headers: [],
+                tarpit_ms: 0,
+                retry_after_secs: 0,
+                mask_error: false,
+                audit,
+            })
+        }
+    }
+
+    // Stage 2: Radix routing + deny_paths + method allowlist
+    let route_idx = match router.match_route(req.host, canon.path, req.method) {
+        .Matched(i) => i
+        .NotFound => {
+            waf_state.record_outcome(req.peer_ip, 404, false, req.now_ms)
+            let audit = RedactedAuditLog.build(
+                req.now_ms, "_none", req.method, canon.path, canon.raw_query,
+                404, req.peer_ip, profile.client_class, profile.ja4, profile.ja4h,
+                "allow", 0, "allow", 0, req.headers, router.config.trust,
+            )
+            return .Err(PipelineRejection {
+                kind: .Reject, status: 404, location: "", reason: "no matching route",
+                headers: [], tarpit_ms: 0, retry_after_secs: 0, mask_error: false, audit,
+            })
+        }
+        .DeniedPath(i) => {
+            let rid = router.routes[i].config.id
+            waf_state.record_outcome(req.peer_ip, 403, true, req.now_ms)
+            let audit = RedactedAuditLog.build(
+                req.now_ms, rid, req.method, canon.path, canon.raw_query,
+                403, req.peer_ip, profile.client_class, profile.ja4, profile.ja4h,
+                "block", 0, "allow", 0, req.headers, router.config.trust,
+            )
+            return .Err(PipelineRejection {
+                kind: .Reject, status: 403, location: "", reason: "path explicitly denied by route policy",
+                headers: [], tarpit_ms: 0, retry_after_secs: 0, mask_error: false, audit,
+            })
+        }
+        .MethodNotAllowed(i) => {
+            let rid = router.routes[i].config.id
+            waf_state.record_outcome(req.peer_ip, 405, false, req.now_ms)
+            let audit = RedactedAuditLog.build(
+                req.now_ms, rid, req.method, canon.path, canon.raw_query,
+                405, req.peer_ip, profile.client_class, profile.ja4, profile.ja4h,
+                "allow", 0, "allow", 0, req.headers, router.config.trust,
+            )
+            return .Err(PipelineRejection {
+                kind: .Reject, status: 405, location: "", reason: "method not allowed on route",
+                headers: [], tarpit_ms: 0, retry_after_secs: 0, mask_error: false, audit,
+            })
+        }
+    }
+
+    let route = router.routes[route_idx].config
+
+    // Stage 3: Non-bypassable Zero-Trust Security Gate + Host == SNI
+    let gate = evaluate_security_gate(
+        router,
+        route,
+        req.host,
+        req.peer_ip,
+        req.sni,
+        req.via_tunnel,
+        req.verified_access_sub,
+    )
+    if gate is .Deny { status, reason } {
+        waf_state.record_outcome(req.peer_ip, status, false, req.now_ms)
+        let audit = RedactedAuditLog.build(
+            req.now_ms, route.id, req.method, canon.path, canon.raw_query,
+            status, req.peer_ip, profile.client_class, profile.ja4, profile.ja4h,
+            "allow", 0, "allow", 0, req.headers, router.config.trust,
+        )
+        return .Err(PipelineRejection {
+            kind: .Reject, status, location: "", reason,
+            headers: [], tarpit_ms: 0, retry_after_secs: 0, mask_error: false, audit,
+        })
+    }
+
+    // Stage 4: Day-0 O(n) WAF (always post-canonicalization & pre-ForwardPermit!)
+    let behav = waf_state.behavior_bonus(req.peer_ip)
+    let waf_res = evaluate_waf(
+        router.config.waf,
+        route,
+        canon,
+        req.headers,
+        req.body.view_of(),
+        profile,
+        behav,
+    )
+    if !waf_res.signals.is_empty() {
+        let trace = WafDecisionTrace {
+            ts_ms: req.now_ms,
+            route_id: route.id.clone(),
+            peer_ip: req.peer_ip.clone(),
+            method: req.method.clone(),
+            path: canon.path.clone(),
+            redacted_query: redact_query_string(canon.raw_query, router.config.trust.extra_redacted_query_params),
+            action: waf_res.action.as_str(),
+            score: waf_res.score,
+            signals: waf_res.signals.clone(),
+        }
+        waf_state.push_trace(move trace)
+    }
+
+    match waf_res.action {
+        .Abort => {
+            waf_state.record_outcome(req.peer_ip, 403, true, req.now_ms)
+            let audit = RedactedAuditLog.build(
+                req.now_ms, route.id, req.method, canon.path, canon.raw_query,
+                403, req.peer_ip, profile.client_class, profile.ja4, profile.ja4h,
+                "abort", waf_res.score, "allow", 0, req.headers, router.config.trust,
+            )
+            return .Err(PipelineRejection {
+                kind: .Abort, status: 403, location: "", reason: "WAF abort threshold exceeded",
+                headers: [], tarpit_ms: 0, retry_after_secs: 0, mask_error: false, audit,
+            })
+        }
+        .Block => {
+            waf_state.record_outcome(req.peer_ip, 403, true, req.now_ms)
+            let audit = RedactedAuditLog.build(
+                req.now_ms, route.id, req.method, canon.path, canon.raw_query,
+                403, req.peer_ip, profile.client_class, profile.ja4, profile.ja4h,
+                "block", waf_res.score, "allow", 0, req.headers, router.config.trust,
+            )
+            return .Err(PipelineRejection {
+                kind: .Reject, status: 403, location: "", reason: "blocked by Day-0 WAF",
+                headers: [], tarpit_ms: 0, retry_after_secs: 0, mask_error: false, audit,
+            })
+        }
+        .Throttle => {
+            waf_state.record_outcome(req.peer_ip, 429, true, req.now_ms)
+            let audit = RedactedAuditLog.build(
+                req.now_ms, route.id, req.method, canon.path, canon.raw_query,
+                429, req.peer_ip, profile.client_class, profile.ja4, profile.ja4h,
+                "throttle", waf_res.score, "allow", 0, req.headers, router.config.trust,
+            )
+            return .Err(PipelineRejection {
+                kind: .Reject, status: 429, location: "", reason: "throttled by Day-0 WAF",
+                headers: [], tarpit_ms: 100, retry_after_secs: 2, mask_error: false, audit,
+            })
+        }
+        .Allow | .ShadowLog => ()
+    }
+
+    // Stage 5: Anti-Agent-Swarm Shield (trap paths, MCP JSON-RPC, concurrency, loop breaker, budget)
+    let principal = derive_cluster_principal(req.peer_ip, profile.ja4)
+    let (swarm_action, slot_held): (SwarmAction, bool) = match route.swarm {
+        .Some(sw_cfg) => swarm.check_and_acquire(
+            route.id, sw_cfg, principal, req.method, canon.path, req.body.view_of(), req.now_ms,
+        )
+        .None => (.Allow, false)
+    }
+
+    match swarm_action {
+        .Abort => {
+            let audit = RedactedAuditLog.build(
+                req.now_ms, route.id, req.method, canon.path, canon.raw_query,
+                403, req.peer_ip, profile.client_class, profile.ja4, profile.ja4h,
+                waf_res.action.as_str(), waf_res.score, "abort", 0, req.headers, router.config.trust,
+            )
+            return .Err(PipelineRejection {
+                kind: .Abort, status: 403, location: "", reason: "swarm shield trap/poison abort",
+                headers: [], tarpit_ms: 0, retry_after_secs: 0, mask_error: false, audit,
+            })
+        }
+        .Block { status, reason_code, mask_error } => {
+            let eff_status: u16 = if mask_error { 429 } else { status }
+            let eff_reason = if mask_error {
+                "rate limit exceeded"
+            } else if reason_code == 4 {
+                "blocked by MCP JSON-RPC tool policy"
+            } else {
+                "blocked by anti-agent-swarm shield"
+            }
+            let audit = RedactedAuditLog.build(
+                req.now_ms, route.id, req.method, canon.path, canon.raw_query,
+                eff_status, req.peer_ip, profile.client_class, profile.ja4, profile.ja4h,
+                waf_res.action.as_str(), waf_res.score, "block", 0, req.headers, router.config.trust,
+            )
+            return .Err(PipelineRejection {
+                kind: .Reject, status: eff_status, location: "", reason: eff_reason,
+                headers: [], tarpit_ms: 0, retry_after_secs: 5, mask_error, audit,
+            })
+        }
+        .Throttle { retry_after_secs, tarpit_ms, mask_error } => {
+            let audit = RedactedAuditLog.build(
+                req.now_ms, route.id, req.method, canon.path, canon.raw_query,
+                429, req.peer_ip, profile.client_class, profile.ja4, profile.ja4h,
+                waf_res.action.as_str(), waf_res.score, "throttle", 0, req.headers, router.config.trust,
+            )
+            return .Err(PipelineRejection {
+                kind: .Reject, status: 429, location: "", reason: "throttled by anti-agent-swarm shield",
+                headers: [], tarpit_ms, retry_after_secs, mask_error, audit,
+            })
+        }
+        .Allow => ()
+    }
+
+    // Stage 6: Redirect routes (no upstream forward needed; release slot if held)
+    if route.redirect is .Some(rd) {
+        if slot_held {
+            swarm.release_and_charge(route.id, principal, true, rd.status, 0)
+        }
+        let loc = if rd.preserve_path_query {
+            if canon.raw_query.is_empty() {
+                "${rd.target}${canon.path}"
+            } else {
+                "${rd.target}${canon.path}?${canon.raw_query}"
+            }
+        } else {
+            rd.target.clone()
+        }
+        let audit = RedactedAuditLog.build(
+            req.now_ms, route.id, req.method, canon.path, canon.raw_query,
+            rd.status, req.peer_ip, profile.client_class, profile.ja4, profile.ja4h,
+            waf_res.action.as_str(), waf_res.score, swarm_action.as_str(), 0,
+            req.headers, router.config.trust,
+        )
+        return .Err(PipelineRejection {
+            kind: .Redirect,
+            status: rd.status,
+            location: loc,
+            reason: "redirect",
+            headers: route.response_headers.clone(),
+            tarpit_ms: 0,
+            retry_after_secs: 0,
+            mask_error: false,
+            audit,
+        })
+    }
+
+    // Stage 7: Mandatory identity-header scrubbing & mint sealed `linear ForwardPermit`
+    let scrubbed = scrub_identity_headers(req.headers, route.scrub_identity_headers)
+    let endpoints = match route.upstream {
+        .Some(up) => up.endpoints.clone()
+        .None => []
+    }
+
+    let permit = ForwardPermit {
+        route_index: route_idx,
+        route_id: route.id.clone(),
+        method: req.method.clone(),
+        canonical_path: canon.path,
+        raw_query: canon.raw_query,
+        peer_ip: req.peer_ip.clone(),
+        principal_key: principal,
+        swarm_slot_held: slot_held,
+        upstream_endpoints: endpoints,
+        scrubbed_headers: scrubbed,
+        raw_headers_for_audit: req.headers.clone(),
+        response_headers: route.response_headers.clone(),
+        profile,
+        waf_action: waf_res.action,
+        waf_score: waf_res.score,
+        swarm_action,
+    }
+    .Ok(permit)
+}
+
+// ============================================================================
+// Pure Sans-IO Connection State Machine (1:1 correspondence with Lean 4
+// `proofs/Veriprox/StateMachine.lean` & verified directly via `pkg/verify`!)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ConnPhase {
+    ReadingHead
+    AwaitingUpstream
+    StreamingResponse
+    Closed
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ConnState {
+    pub phase: ConnPhase
+    pub keep_alive: bool
+    pub requests_served: u64
+    pub max_requests: u64
+    pub active_tenant: u64
+    pub in_flight_slot: bool
+    pub gate_verified: bool
+    pub waf_verified: bool
+    pub headers_scrubbed: bool
+}
+
+pub fn ConnState.init(max_requests: u64) -> ConnState {
+    ConnState {
+        phase: .ReadingHead,
+        keep_alive: true,
+        requests_served: 0,
+        max_requests,
+        active_tenant: 0,
+        in_flight_slot: false,
+        gate_verified: false,
+        waf_verified: false,
+        headers_scrubbed: false,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ConnEvent {
+    HeadAccepted { tenant_id: u64, keep_alive: bool, gate_ok: bool, waf_ok: bool, scrubbed: bool }
+    HeadRejected
+    UpstreamResponseComplete
+    UpstreamReset
+    ClientEof
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConnAction {
+    ForwardUpstream { tenant_id: u64 }
+    SendErrorAndClose { status: u16 }
+    CompleteResponse { reuse_conn: bool }
+    CloseConn
+    InvalidTransition
+}
+
+/// Pure Sans-IO connection state transition enforcing:
+/// - Never forwards without `gate_ok && waf_ok && scrubbed`
+/// - Enforces `max_requests` ceiling on keep-alive reuse
+/// - Resets `active_tenant` and releases `in_flight_slot` on response complete or reset
+///   (zero cross-tenant pooled keep-alive leakage!)
+pub fn step_conn(st: ConnState, ev: ConnEvent) -> (ConnState, ConnAction) {
+    match st.phase {
+        .ReadingHead => match ev {
+            .HeadAccepted { tenant_id, keep_alive, gate_ok, waf_ok, scrubbed } => {
+                if st.requests_served >= st.max_requests {
+                    let closed = ConnState { phase: .Closed, in_flight_slot: false, active_tenant: 0, ..st }
+                    return (closed, .CloseConn)
+                }
+                if !gate_ok || !waf_ok || !scrubbed {
+                    let closed = ConnState {
+                        phase: .Closed,
+                        in_flight_slot: false,
+                        active_tenant: 0,
+                        gate_verified: false,
+                        waf_verified: false,
+                        headers_scrubbed: false,
+                        ..st
+                    }
+                    return (closed, .SendErrorAndClose { status: 403 })
+                }
+                let next = ConnState {
+                    phase: .AwaitingUpstream,
+                    keep_alive,
+                    active_tenant: tenant_id,
+                    in_flight_slot: true,
+                    gate_verified: true,
+                    waf_verified: true,
+                    headers_scrubbed: true,
+                    ..st
+                }
+                (next, .ForwardUpstream { tenant_id })
+            }
+            .HeadRejected => {
+                let closed = ConnState { phase: .Closed, active_tenant: 0, in_flight_slot: false, ..st }
+                (closed, .SendErrorAndClose { status: 400 })
+            }
+            .ClientEof => {
+                let closed = ConnState { phase: .Closed, active_tenant: 0, in_flight_slot: false, ..st }
+                (closed, .CloseConn)
+            }
+            _ => (st, .InvalidTransition)
+        }
+        .AwaitingUpstream => match ev {
+            .UpstreamResponseComplete => {
+                let served = st.requests_served + 1
+                let reuse = st.keep_alive && served < st.max_requests
+                let next = ConnState {
+                    phase: if reuse { .ReadingHead } else { .Closed },
+                    requests_served: served,
+                    active_tenant: 0,
+                    in_flight_slot: false,
+                    gate_verified: false,
+                    waf_verified: false,
+                    headers_scrubbed: false,
+                    ..st
+                }
+                (next, .CompleteResponse { reuse_conn: reuse })
+            }
+            .UpstreamReset | .ClientEof => {
+                let closed = ConnState {
+                    phase: .Closed,
+                    active_tenant: 0,
+                    in_flight_slot: false,
+                    gate_verified: false,
+                    waf_verified: false,
+                    headers_scrubbed: false,
+                    ..st
+                }
+                (closed, .CloseConn)
+            }
+            _ => (st, .InvalidTransition)
+        }
+        .StreamingResponse => match ev {
+            .UpstreamResponseComplete => {
+                let served = st.requests_served + 1
+                let reuse = st.keep_alive && served < st.max_requests
+                let next = ConnState {
+                    phase: if reuse { .ReadingHead } else { .Closed },
+                    requests_served: served,
+                    active_tenant: 0,
+                    in_flight_slot: false,
+                    gate_verified: false,
+                    waf_verified: false,
+                    headers_scrubbed: false,
+                    ..st
+                }
+                (next, .CompleteResponse { reuse_conn: reuse })
+            }
+            .UpstreamReset | .ClientEof => {
+                let closed = ConnState {
+                    phase: .Closed,
+                    active_tenant: 0,
+                    in_flight_slot: false,
+                    gate_verified: false,
+                    waf_verified: false,
+                    headers_scrubbed: false,
+                    ..st
+                }
+                (closed, .CloseConn)
+            }
+            _ => (st, .InvalidTransition)
+        }
+        .Closed => (st, .InvalidTransition)
+    }
+}

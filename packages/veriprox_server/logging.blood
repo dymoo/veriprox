@@ -1,0 +1,78 @@
+namespace veriprox.server
+
+/// **Blood Idiom: Effect Service consuming sealed linear `RedactedAuditLog`!**
+///
+/// No caller in `veriprox_server` can emit an access/security log without going
+/// through `veriprox.core.RedactedAuditLog.build(...)`, guaranteeing at compile
+/// time that sensitive headers and query parameters are stripped before I/O.
+pub shareable service AuditSink {
+    fn emit(move record: veriprox.core.RedactedAuditLog, obs: veriprox.core.ObservabilityConfig)
+}
+
+/// Production Loki/Alloy-native structured JSON lines sink (stderr).
+/// Automatically suppresses noisy 2xx healthcheck paths configured in `obs`.
+pub layer AuditSink.Stderr: AuditSink needs { std.sys.Stdio } {
+    fn emit(move record: veriprox.core.RedactedAuditLog, obs: veriprox.core.ObservabilityConfig) {
+        if !obs.emit_access_logs {
+            record.suppress()
+            return
+        }
+        let payload = record.into_payload()
+        if should_suppress_healthcheck(payload.path, payload.status, obs.drop_healthcheck_2xx_paths) {
+            return
+        }
+        let line = std.json.encode(payload)
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+/// Zero-overhead null sink (used in benchmarks or when access logging is disabled).
+pub layer AuditSink.Null: AuditSink {
+    fn emit(move record: veriprox.core.RedactedAuditLog, _obs: veriprox.core.ObservabilityConfig) {
+        record.suppress()
+    }
+}
+
+/// In-memory bounded ring buffer handle for deterministic tests verifying log redaction.
+pub struct AuditRingBuffer {
+    pub lines: Vec<str>
+    pub suppressed_count: u64
+    pub max_lines: u64
+}
+
+pub fn AuditRingBuffer.new(max_lines: u64) -> AuditRingBuffer {
+    AuditRingBuffer { lines: [], suppressed_count: 0, max_lines: std.num.max(max_lines, 16) }
+}
+
+/// Deterministic in-memory `AuditSink` layer for zero-I/O replay & redaction tests.
+pub layer AuditSink.Memory(
+    move ring: std.sync.Shared<std.sync.Mutex<AuditRingBuffer>>,
+): AuditSink {
+    fn emit(move record: veriprox.core.RedactedAuditLog, obs: veriprox.core.ObservabilityConfig) {
+        if !obs.emit_access_logs {
+            record.suppress()
+            std.sync.Shared.with_mutex(ring) { mut b => b.suppressed_count += 1 }
+            return
+        }
+        let payload = record.into_payload()
+        if should_suppress_healthcheck(payload.path, payload.status, obs.drop_healthcheck_2xx_paths) {
+            std.sync.Shared.with_mutex(ring) { mut b => b.suppressed_count += 1 }
+            return
+        }
+        let line = std.json.encode(payload)
+        std.sync.Shared.with_mutex(ring) { mut b =>
+            if b.lines.len() >= b.max_lines {
+                let _ = try b.lines.pop()
+            }
+            b.lines.push(line)
+        }
+    }
+}
+
+priv fn should_suppress_healthcheck(path: str, status: u16, drop_paths: Vec<str>) -> bool {
+    if status < 200 || status >= 300 { return false }
+    for i in 0..drop_paths.len() {
+        if path == drop_paths[i] { return true }
+    }
+    false
+}

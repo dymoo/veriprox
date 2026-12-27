@@ -1,0 +1,216 @@
+namespace veriprox.k8s
+
+/// Kubernetes ObjectMeta subset shared across CRDs and EndpointSlices.
+@derive(std.Json, Eq, Show)
+pub struct ObjectMeta {
+    pub name: str
+    pub r#namespace: str = "default"
+}
+
+/// Strictly typed `EdgePolicy` CRD (`veriprox.io/v1alpha1`) replacing handwritten
+/// Caddyfile snippets, MetalLB static IPs, and per-pod `mtls-receiver` sidecars.
+@derive(std.Json, Eq, Show)
+pub struct EdgePolicySpec {
+    pub hosts: Vec<str> = []
+    pub path_prefixes: Vec<str> = ["/"]
+    pub deny_paths: Vec<str> = []
+    pub methods: Vec<str> = []
+    pub gate: veriprox.core.SecurityGateConfig = veriprox.core.SecurityGateConfig {}
+    pub require_host_eq_sni: bool = true
+    pub scrub_identity_headers: bool = true
+    pub service_name: str = ""
+    pub service_port: u16 = 8080
+    pub keepalive: bool = true
+    pub flush_immediately: bool = false
+    pub health_check_path: Option<str> = .None
+    pub response_headers: Vec<veriprox.core.HeaderPair> = []
+    pub redirect: Option<veriprox.core.RedirectConfig> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EdgePolicy {
+    pub apiVersion: str = "veriprox.io/v1alpha1"
+    pub kind: str = "EdgePolicy"
+    pub metadata: ObjectMeta
+    pub spec: EdgePolicySpec
+}
+
+/// Strictly typed `WafPolicy` CRD (`veriprox.io/v1alpha1`) attaching Day-0 O(n) WAF,
+/// positive JSON schema constraints, and Anti-Agent-Swarm + MCP guard policies to a route.
+@derive(std.Json, Eq, Show)
+pub struct WafPolicySpec {
+    pub target_policy_name: str
+    pub waf: veriprox.core.RouteWafConfig = veriprox.core.RouteWafConfig {}
+    pub swarm: Option<veriprox.core.SwarmConfig> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WafPolicy {
+    pub apiVersion: str = "veriprox.io/v1alpha1"
+    pub kind: str = "WafPolicy"
+    pub metadata: ObjectMeta
+    pub spec: WafPolicySpec
+}
+
+/// Strictly typed `TunnelRoute` CRD (`veriprox.io/v1alpha1`) configuring native
+/// outbound Cloudflare Tunnel connectors without standalone `cloudflared` sidecars.
+@derive(std.Json, Eq, Show)
+pub struct TunnelRouteSpec {
+    pub tunnel_name: str
+    pub tunnel_id: str
+    pub account_tag: str = ""
+    pub tunnel_secret_env: str = "CLOUDFLARE_TUNNEL_SECRET"
+    pub transport: str = "quic"
+    pub ha_connections: u64 = 4
+    pub private_hostnames: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TunnelRoute {
+    pub apiVersion: str = "veriprox.io/v1alpha1"
+    pub kind: str = "TunnelRoute"
+    pub metadata: ObjectMeta
+    pub spec: TunnelRouteSpec
+}
+
+/// Live pod endpoints resolved from Kubernetes `EndpointSlice` (eliminates MetalLB IP sprawl).
+@derive(std.Json, Eq, Show)
+pub struct ServiceEndpoints {
+    pub service_name: str
+    pub r#namespace: str = "default"
+    pub ready_addresses: Vec<str> = []
+}
+
+/// Snapshot of watched Kubernetes resources compiled into a canonical `ProxyConfig`.
+@derive(std.Json, Eq, Show)
+pub struct ClusterSnapshot {
+    pub edge_policies: Vec<EdgePolicy> = []
+    pub waf_policies: Vec<WafPolicy> = []
+    pub tunnel_routes: Vec<TunnelRoute> = []
+    pub endpoint_slices: Vec<ServiceEndpoints> = []
+}
+
+/// Emit the complete multi-document Kubernetes CustomResourceDefinition YAML
+/// for `EdgePolicy`, `WafPolicy`, and `TunnelRoute`, self-verified with `pkg/yaml`.
+pub fn emit_crd_yaml_bundle() -> str fails { yaml.Error } {
+    let doc = r#"apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: edgepolicies.veriprox.io
+spec:
+  group: veriprox.io
+  scope: Namespaced
+  names:
+    plural: edgepolicies
+    singular: edgepolicy
+    kind: EdgePolicy
+    shortNames: [ep]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [hosts, gate]
+              properties:
+                hosts:
+                  type: array
+                  items: { type: string }
+                path_prefixes:
+                  type: array
+                  items: { type: string }
+                deny_paths:
+                  type: array
+                  items: { type: string }
+                methods:
+                  type: array
+                  items: { type: string }
+                gate:
+                  type: object
+                  required: [type]
+                  properties:
+                    type:
+                      type: string
+                      enum: [public, owner_only, internal_only, tunnel_only, access_gated]
+                    team_name: { type: string }
+                    aud_tags:
+                      type: array
+                      items: { type: string }
+                    require_tunnel: { type: boolean }
+                require_host_eq_sni: { type: boolean }
+                scrub_identity_headers: { type: boolean }
+                service_name: { type: string }
+                service_port: { type: integer }
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: wafpolicies.veriprox.io
+spec:
+  group: veriprox.io
+  scope: Namespaced
+  names:
+    plural: wafpolicies
+    singular: wafpolicy
+    kind: WafPolicy
+    shortNames: [wp]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [target_policy_name]
+              properties:
+                target_policy_name: { type: string }
+                waf: { type: object }
+                swarm: { type: object }
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: tunnelroutes.veriprox.io
+spec:
+  group: veriprox.io
+  scope: Namespaced
+  names:
+    plural: tunnelroutes
+    singular: tunnelroute
+    kind: TunnelRoute
+    shortNames: [tr]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [tunnel_name, tunnel_id]
+              properties:
+                tunnel_name: { type: string }
+                tunnel_id: { type: string }
+                account_tag: { type: string }
+                tunnel_secret_env: { type: string }
+                transport:
+                  type: string
+                  enum: [quic, http2]
+                ha_connections: { type: integer }
+                private_hostnames:
+                  type: array
+                  items: { type: string }
+"#
+    // Self-verify emitted CRD bundle parses cleanly as YAML 1.2.2 via `pkg/yaml`
+    let _ = yaml.parse_all(doc)?
+    doc
+}

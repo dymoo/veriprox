@@ -1,13 +1,16 @@
-/target
-**/*.rs.bk
-*.pdb
-.DS_Store
+# Build & toolchain artifacts
+.blood/
+target/
+/veriprox
+/veriprox-bench
+*.o
+*.ll
+*.bc
 
-# Lean 4 / Lake build artifacts
+# Lean 4 build cache
 proofs/.lake/
-proofs/build/
 
-# Local test / benchmark scratch artifacts
-*.log
-*.pid
-bench/results/*.tmp
+# OS / editor noise
+.DS_Store
+*.swp
+*~

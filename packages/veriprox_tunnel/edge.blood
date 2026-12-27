@@ -1,0 +1,293 @@
+namespace veriprox.tunnel
+
+/// **Blood Idiom: Effect Service for Cloudflare Tunnel Transport!**
+///
+/// Abstracts the outbound-only edge transport so tunnel HA registration,
+/// heartbeats, failover, and HTTP stream dispatch run deterministically
+/// against `TunnelTransport.MockEdge` with zero network sockets.
+pub service TunnelTransport {
+    fn open_session(tunnel_id: str, conn_index: u16) -> u64 fails { TunnelError }
+    fn send_and_recv(session_id: u64, move frame: TunnelFrame) -> TunnelFrame fails { TunnelError }
+    fn close_session(session_id: u64)
+}
+
+/// Internal state of the deterministic in-memory mock Cloudflare edge server.
+pub struct MockEdgeConfig {
+    pub expected_tunnel_id: str
+    pub expected_secret: std.Redacted<str>
+    pub edge_location: str = "lax01-mock"
+    pub fail_conn_index: Option<u16> = .None
+}
+
+pub struct MockEdgeState {
+    pub next_session_id: u64 = 1
+    pub active_sessions: Vec<u64> = []
+    pub registered_count: u64 = 0
+    pub heartbeats_seen: u64 = 0
+}
+
+/// Deterministic zero-socket mock Cloudflare edge server layer for E2E & replay tests.
+pub layer TunnelTransport.MockEdge(move cfg: MockEdgeConfig): TunnelTransport {
+    let state: std.sync.Shared<std.sync.Mutex<MockEdgeState>> =
+        std.sync.Shared.new_mutex<MockEdgeState>(MockEdgeState {})
+
+    fn open_session(tunnel_id: str, conn_index: u16) -> u64 fails { TunnelError } {
+        if cfg.fail_conn_index is .Some(bad) {
+            if bad == conn_index { fail .EdgeUnavailable }
+        }
+        if tunnel_id != cfg.expected_tunnel_id {
+            fail .AuthRejected
+        }
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let sid = st.next_session_id
+            st.next_session_id += 1
+            st.active_sessions.push(sid)
+            sid
+        }
+    }
+
+    fn send_and_recv(session_id: u64, move frame: TunnelFrame) -> TunnelFrame fails { TunnelError } {
+        // Round-trip through the real wire encoder/decoder to verify wire fidelity!
+        let wire = encode_frame(frame)?
+        let decoded = decode_frame(wire.view_of())?
+
+        let known = std.sync.Shared.with_mutex(state) { st =>
+            st.active_sessions.contains(session_id)
+        }
+        if !known { fail .SessionNotFound }
+
+        match decoded.kind {
+            .RegisterConnection => {
+                let text = std.text.from_utf8_slice(decoded.payload.view_of()) catch {
+                    _ => fail .AuthRejected
+                }
+                let req = std.json.decode<RegisterConnectionPayload>(text) catch {
+                    _ => fail .AuthRejected
+                }
+                let expected = compute_tunnel_auth_digest(
+                    cfg.expected_tunnel_id,
+                    cfg.expected_secret,
+                    req.conn_index,
+                )
+                if req.tunnel_id != cfg.expected_tunnel_id || req.auth_digest_hex != expected {
+                    let ack = RegisterAckPayload {
+                        accepted: false,
+                        edge_location: cfg.edge_location.clone(),
+                        session_token: "",
+                        reason: "invalid tunnel credentials",
+                    }
+                    let ack_bytes = std.bytes.of_str(std.json.encode(ack))
+                    return TunnelFrame {
+                        kind: .RegisterAck,
+                        conn_index: decoded.conn_index,
+                        stream_id: decoded.stream_id,
+                        payload: ack_bytes,
+                    }
+                }
+                std.sync.Shared.with_mutex(state) { mut st =>
+                    st.registered_count += 1
+                }
+                let ack = RegisterAckPayload {
+                    accepted: true,
+                    edge_location: cfg.edge_location.clone(),
+                    session_token: "edge-sess-$session_id",
+                    reason: "",
+                }
+                TunnelFrame {
+                    kind: .RegisterAck,
+                    conn_index: decoded.conn_index,
+                    stream_id: decoded.stream_id,
+                    payload: std.bytes.of_str(std.json.encode(ack)),
+                }
+            }
+            .Heartbeat => {
+                std.sync.Shared.with_mutex(state) { mut st =>
+                    st.heartbeats_seen += 1
+                }
+                TunnelFrame {
+                    kind: .HeartbeatAck,
+                    conn_index: decoded.conn_index,
+                    stream_id: decoded.stream_id,
+                    payload: decoded.payload,
+                }
+            }
+            .UnregisterConnection | .GracefulShutdown => {
+                TunnelFrame {
+                    kind: .GracefulShutdown,
+                    conn_index: decoded.conn_index,
+                    stream_id: decoded.stream_id,
+                    payload: [],
+                }
+            }
+            _ => TunnelFrame {
+                kind: .HttpStreamResponse,
+                conn_index: decoded.conn_index,
+                stream_id: decoded.stream_id,
+                payload: decoded.payload,
+            }
+        }
+    }
+
+    fn close_session(session_id: u64) {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let kept: Vec<u64> = []
+            for i in 0..st.active_sessions.len() {
+                if st.active_sessions[i] != session_id {
+                    kept.push(st.active_sessions[i])
+                }
+            }
+            st.active_sessions = move kept
+        }
+    }
+}
+
+/// Register all HA connector slots in `pool` against `TunnelTransport`, tolerating
+/// partial edge unavailability as long as at least one HA slot succeeds.
+pub fn register_ha_pool(
+    mut pool: TunnelHaPool,
+    secret: std.Redacted<str>,
+) -> u64 needs { TunnelTransport, std.sys.Clock } fails { TunnelError } {
+    let now_ms = std.sys.Clock.now() / 1_000_000
+    let connected: u64 = 0
+
+    for i in 0..pool.slots.len() {
+        let idx = pool.slots[i].conn_index
+        let sess_res = try TunnelTransport.open_session(pool.config.tunnel_id, idx)
+        match sess_res {
+            .Err(TunnelError.AuthRejected) => fail .AuthRejected
+            .Err(_) => {
+                pool.slots[i].state = .Disconnected
+                pool.slots[i].consecutive_failures += 1
+            }
+            .Ok(sid) => {
+                pool.slots[i].state = .Registering
+                let reg = RegisterConnectionPayload {
+                    tunnel_id: pool.config.tunnel_id.clone(),
+                    account_tag: pool.config.account_tag.clone(),
+                    conn_index: idx,
+                    transport: pool.config.transport.clone(),
+                    private_hostnames: pool.config.private_hostnames.clone(),
+                    auth_digest_hex: compute_tunnel_auth_digest(pool.config.tunnel_id, secret, idx),
+                }
+                let frame = TunnelFrame {
+                    kind: .RegisterConnection,
+                    conn_index: idx,
+                    stream_id: 0,
+                    payload: std.bytes.of_str(std.json.encode(reg)),
+                }
+                let reply = TunnelTransport.send_and_recv(sid, move frame) catch {
+                    _ => {
+                        TunnelTransport.close_session(sid)
+                        pool.slots[i].state = .Disconnected
+                        pool.slots[i].consecutive_failures += 1
+                        continue
+                    }
+                }
+                let ack_str = std.text.from_utf8_slice(reply.payload.view_of()) catch { _ => "" }
+                let ack = std.json.decode<RegisterAckPayload>(ack_str) catch {
+                    _ => {
+                        TunnelTransport.close_session(sid)
+                        pool.slots[i].state = .Disconnected
+                        continue
+                    }
+                }
+                if !ack.accepted {
+                    TunnelTransport.close_session(sid)
+                    fail .AuthRejected
+                }
+                pool.slots[i].state = .Active
+                pool.slots[i].session_id = .Some(sid)
+                pool.slots[i].edge_location = ack.edge_location
+                pool.slots[i].last_heartbeat_ms = now_ms
+                pool.slots[i].consecutive_failures = 0
+                connected += 1
+            }
+        }
+    }
+
+    if connected == 0 { fail .PoolDegraded }
+    connected
+}
+
+/// Send heartbeats across all active HA slots, updating liveness timestamps.
+pub fn heartbeat_ha_pool(mut pool: TunnelHaPool) -> u64 needs { TunnelTransport, std.sys.Clock } {
+    let now_ms = std.sys.Clock.now() / 1_000_000
+    let ok_count: u64 = 0
+    for i in 0..pool.slots.len() {
+        if pool.slots[i].state is .Active {
+            if pool.slots[i].session_id is .Some(sid) {
+                let hb = TunnelFrame {
+                    kind: .Heartbeat,
+                    conn_index: pool.slots[i].conn_index,
+                    stream_id: 0,
+                    payload: [],
+                }
+                let res = try TunnelTransport.send_and_recv(sid, move hb)
+                match res {
+                    .Ok(rep) if rep.kind is .HeartbeatAck => {
+                        pool.slots[i].last_heartbeat_ms = now_ms
+                        pool.total_heartbeats += 1
+                        ok_count += 1
+                    }
+                    _ => {
+                        TunnelTransport.close_session(sid)
+                        pool.slots[i].state = .Disconnected
+                        pool.slots[i].session_id = .None
+                        pool.slots[i].consecutive_failures += 1
+                    }
+                }
+            }
+        }
+    }
+    ok_count
+}
+
+/// Dispatch an inbound `TunnelHttpRequest` through fail-closed Access JWT verification
+/// (when the route is `access_gated`) and directly into the non-bypassable `veriprox_core`
+/// linear `ForwardPermit` pipeline (zero loopback `cloudflared` hop!).
+pub fn dispatch_tunnel_request(
+    router: veriprox.core.CompiledRouter,
+    mut waf_state: veriprox.core.WafState,
+    mut swarm: veriprox.core.SwarmShield,
+    req: TunnelHttpRequest,
+    now_unix: i64,
+) -> Result<veriprox.core.ForwardPermit, veriprox.core.PipelineRejection> needs { AccessJwks } {
+    // Determine if the target route requires Access JWT verification before pipeline evaluation
+    let verified_sub: Option<str> = match try veriprox.core.canonicalize_target(req.target) {
+        .Ok(canon) => match router.match_route(req.host, canon.path, req.method) {
+            .Matched(idx) => {
+                let rc = router.routes[idx].config
+                if rc.gate.r#type == "access_gated" {
+                    let team = rc.gate.team_name ?? ""
+                    match extract_access_jwt_header(req.headers) {
+                        .Some(tok) => match try verify_access_jwt(tok, team, rc.gate.aud_tags, now_unix) {
+                            .Ok(id) => .Some(id.subject)
+                            .Err(_) => .None
+                        }
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+        .Err(_) => .None
+    }
+
+    let incoming = veriprox.core.IncomingRequest {
+        method: req.method.clone(),
+        raw_target: req.target.clone(),
+        version_minor: 1,
+        host: req.host.clone(),
+        headers: req.headers.clone(),
+        body: std.bytes.of_str(req.body_text),
+        peer_ip: req.cf_connecting_ip.clone(),
+        sni: .Some(veriprox.core.strip_host_port(req.host)),
+        via_tunnel: true,
+        verified_access_sub: verified_sub,
+        tls_hello: .None,
+        now_ms: if now_unix > 0 { (now_unix.to_u64()) * 1000 } else { 0 },
+    }
+    veriprox.core.evaluate_request_pipeline(router, mut waf_state, mut swarm, incoming)
+}

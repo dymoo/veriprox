@@ -1,0 +1,418 @@
+namespace veriprox.server
+
+/// Response received from an upstream backend (or `Upstream.Mock`).
+@derive(Eq, Show)
+pub struct UpstreamResponse {
+    pub status: u16
+    pub headers: Vec<veriprox.core.HeaderPair>
+    pub body: Vec<u8>
+    pub upstream_cost: u64
+    pub keep_alive: bool
+}
+
+/// Errors raised while dialing or exchanging HTTP/1.1 with an upstream endpoint.
+@derive(Copy, Eq, Show)
+pub enum UpstreamError {
+    NoEndpoint
+    InvalidEndpoint
+    ConnectFailed
+    WriteFailed
+    ReadFailed
+    MalformedResponse
+}
+
+/// **Blood Idiom: Effect Service for Upstream Backend Transport!**
+///
+/// Swapping `Upstream.Tcp` (production) for `Upstream.Mock` (tests) runs the
+/// entire request pipeline, WAF, Swarm Shield, header scrubbing, `X-Veriprox-Cost`
+/// charging, and `RedactedAuditLog` emission deterministically with zero sockets.
+pub shareable service Upstream {
+    fn exchange(
+        endpoint: str,
+        method: str,
+        target: str,
+        headers: [veriprox.core.HeaderPair],
+        body: [u8],
+    ) -> UpstreamResponse fails { UpstreamError }
+}
+
+/// Mock upstream response rule for deterministic zero-socket tests.
+@derive(Eq, Show)
+pub struct MockUpstreamReply {
+    pub status: u16 = 200
+    pub body: str = "ok"
+    pub extra_cost: u64 = 0
+    pub echo_headers: bool = false
+}
+
+pub struct MockUpstreamState {
+    pub reply: MockUpstreamReply
+    pub received_count: u64 = 0
+    pub last_headers: Vec<veriprox.core.HeaderPair> = []
+    pub last_target: str = ""
+    pub last_endpoint: str = ""
+}
+
+/// Zero-socket deterministic `Upstream` layer recording scrubbed headers seen by origin.
+pub layer Upstream.Mock(
+    move st: std.sync.Shared<std.sync.Mutex<MockUpstreamState>>,
+): Upstream {
+    fn exchange(
+        endpoint: str,
+        _method: str,
+        target: str,
+        headers: [veriprox.core.HeaderPair],
+        _body: [u8],
+    ) -> UpstreamResponse fails { UpstreamError } {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.received_count += 1
+            s.last_endpoint = endpoint.clone()
+            s.last_target = target.clone()
+            let hdrs: Vec<veriprox.core.HeaderPair> = []
+            for i in 0..headers.len() {
+                hdrs.push(headers[i].clone())
+            }
+            s.last_headers = move hdrs
+            let out_headers: Vec<veriprox.core.HeaderPair> = [
+                veriprox.core.HeaderPair { name: "Content-Type", value: "text/plain" },
+            ]
+            if s.reply.extra_cost > 0 {
+                out_headers.push(veriprox.core.HeaderPair {
+                    name: "X-Veriprox-Cost",
+                    value: "${s.reply.extra_cost}",
+                })
+            }
+            UpstreamResponse {
+                status: s.reply.status,
+                headers: out_headers,
+                body: std.bytes.of_str(s.reply.body),
+                upstream_cost: s.reply.extra_cost,
+                keep_alive: true,
+            }
+        }
+    }
+}
+
+/// Production TCP HTTP/1.1 upstream layer (non-pooled single-exchange fallback).
+pub layer Upstream.Tcp: Upstream needs { std.sys.Net } {
+    fn exchange(
+        endpoint: str,
+        method: str,
+        target: str,
+        headers: [veriprox.core.HeaderPair],
+        body: [u8],
+    ) -> UpstreamResponse fails { UpstreamError } {
+        let addr = parse_socket_addr(endpoint) ?? fail .InvalidEndpoint
+        let fd = std.sys.Net.connect(addr, .None) catch { _ => fail .ConnectFailed }
+        defer std.sys.Net.close_quiet(move fd)
+        exchange_on_fd(fd, endpoint, method, target, headers, body, false)?
+    }
+}
+
+/// **Linear Sticky Keep-Alive Upstream Connection** held per client worker loop.
+/// Because `std.os.Fd` is `linear` in Blood, the compiler guarantees the upstream
+/// socket is ALWAYS closed cleanly on worker exit or endpoint switch (zero fd leaks!).
+pub linear struct StickyUpstreamConn {
+    priv endpoint: str
+    priv fd: Option<std.os.Fd>
+}
+
+pub fn StickyUpstreamConn.empty() -> StickyUpstreamConn {
+    StickyUpstreamConn { endpoint: "", fd: .None }
+}
+
+pub fn StickyUpstreamConn.close(move conn: StickyUpstreamConn) needs { std.sys.Net } {
+    let StickyUpstreamConn { endpoint: _, fd } = conn
+    if move fd is .Some(sock) {
+        std.sys.Net.close_quiet(move sock)
+    }
+}
+
+/// Forward an HTTP/1.1 request reusing a persistent keep-alive TCP socket when
+/// connected to the same endpoint, reconnecting transparently on stale EOF.
+pub fn StickyUpstreamConn.exchange(
+    mut conn: StickyUpstreamConn,
+    endpoint: str,
+    method: str,
+    target: str,
+    headers: [veriprox.core.HeaderPair],
+    body: [u8],
+) -> UpstreamResponse needs { std.sys.Net } fails { UpstreamError } {
+    // If connected to a different endpoint, close old socket cleanly
+    if conn.endpoint != endpoint {
+        let prev = std.mem.replace(mut conn.fd, .None)
+        if move prev is .Some(old_fd) {
+            std.sys.Net.close_quiet(move old_fd)
+        }
+        conn.endpoint = endpoint.clone()
+    }
+
+    // Try existing persistent keep-alive socket once
+    let held = std.mem.replace(mut conn.fd, .None)
+    if move held is .Some(existing_fd) {
+        let attempt = try exchange_on_fd(existing_fd, endpoint, method, target, headers, body, true)
+        match attempt {
+            .Ok(resp) => {
+                if resp.keep_alive {
+                    let prev_slot = std.mem.replace(mut conn.fd, .Some(move existing_fd))
+                    if move prev_slot is .Some(old) { std.sys.Net.close_quiet(move old) }
+                } else {
+                    std.sys.Net.close_quiet(move existing_fd)
+                }
+                return resp
+            }
+            .Err(_) => {
+                // Stale keep-alive connection; close and fall through to fresh dial
+                std.sys.Net.close_quiet(move existing_fd)
+            }
+        }
+    }
+
+    // Fresh dial
+    let addr = parse_socket_addr(endpoint) ?? fail .InvalidEndpoint
+    let fresh_fd = std.sys.Net.connect(addr, .None) catch { _ => fail .ConnectFailed }
+    let res = try exchange_on_fd(fresh_fd, endpoint, method, target, headers, body, true)
+    match res {
+        .Ok(resp) => {
+            if resp.keep_alive {
+                let prev_slot2 = std.mem.replace(mut conn.fd, .Some(move fresh_fd))
+                if move prev_slot2 is .Some(old2) { std.sys.Net.close_quiet(move old2) }
+            } else {
+                std.sys.Net.close_quiet(move fresh_fd)
+            }
+            resp
+        }
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fresh_fd)
+            fail e
+        }
+    }
+}
+
+/// Active TCP + HTTP/1.1 health probe for an upstream endpoint.
+pub fn probe_endpoint_health(endpoint: str, path: str) -> bool needs { std.sys.Net } {
+    let addr = match parse_socket_addr(endpoint) {
+        .Some(a) => a
+        .None => return false
+    }
+    let fd = std.sys.Net.connect(addr, .None) catch { _ => return false }
+    defer std.sys.Net.close_quiet(move fd)
+    let resp = exchange_on_fd(fd, endpoint, "GET", path, [], [], false) catch { _ => return false }
+    resp.status >= 200 && resp.status < 400
+}
+
+/// Execute an HTTP/1.1 request/response exchange on an open blocking TCP socket `fd`.
+pub fn exchange_on_fd(
+    fd: std.os.Fd,
+    endpoint: str,
+    method: str,
+    target: str,
+    headers: [veriprox.core.HeaderPair],
+    body: [u8],
+    want_keepalive: bool,
+) -> UpstreamResponse needs { std.sys.Net } fails { UpstreamError } {
+    let req_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256 + body.len())
+    req_buf.push_str(method)
+    req_buf.push_byte(' ')
+    req_buf.push_str(target)
+    req_buf.push_str(" HTTP/1.1\r\n")
+
+    let has_host: bool = false
+    for i in 0..headers.len() {
+        let h = headers[i]
+        if veriprox.core.eq_ascii_icase(h.name, "connection")
+            || veriprox.core.eq_ascii_icase(h.name, "transfer-encoding")
+            || veriprox.core.eq_ascii_icase(h.name, "content-length")
+        {
+            continue
+        }
+        if veriprox.core.eq_ascii_icase(h.name, "host") { has_host = true }
+        req_buf.push_str(h.name)
+        req_buf.push_str(": ")
+        req_buf.push_str(h.value)
+        req_buf.push_str("\r\n")
+    }
+    if !has_host {
+        req_buf.push_str("Host: ")
+        req_buf.push_str(endpoint)
+        req_buf.push_str("\r\n")
+    }
+    if body.len() > 0 {
+        req_buf.push_str("Content-Length: ")
+        req_buf.push_u64(body.len())
+        req_buf.push_str("\r\n")
+    }
+    if want_keepalive {
+        req_buf.push_str("Connection: keep-alive\r\n\r\n")
+    } else {
+        req_buf.push_str("Connection: close\r\n\r\n")
+    }
+    if body.len() > 0 {
+        req_buf.push_bytes(body)
+    }
+
+    std.sys.Net.send(fd, req_buf.view_of()) catch { _ => fail .WriteFailed }
+
+    // Read HTTP/1.1 response head
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    let head_end: Option<u64> = .None
+    while head_end.is_none() {
+        let n = std.sys.Net.recv(fd, mut rx) catch { _ => fail .ReadFailed }
+        if n == 0 { fail .ReadFailed }
+        head_end = find_resp_head_end(rx.view_of())
+        if rx.len() > 65536 && head_end.is_none() { fail .MalformedResponse }
+    }
+    let hend = head_end ?? fail .MalformedResponse
+    let body_start = hend + 4
+
+    let head_str = std.text.from_utf8_slice(rx.view_of()[0..hend]) catch {
+        _ => fail .MalformedResponse
+    }
+    let (status, resp_headers, content_len, is_chunked, upstream_cost, resp_ka) =
+        parse_upstream_response_head(head_str)?
+
+    // Read response body
+    let body_bytes: Vec<u8> = if method == "HEAD" || status == 204 || status == 304 {
+        []
+    } else if is_chunked {
+        while !chunked_complete(rx.view_of()[body_start..]) {
+            let n = std.sys.Net.recv(fd, mut rx) catch { _ => fail .ReadFailed }
+            if n == 0 { break }
+            if rx.len() > 4_194_304 { fail .MalformedResponse }
+        }
+        veriprox.core.decode_chunked_body(rx.view_of()[body_start..], 1_048_576, 4_194_304) catch {
+            _ => fail .MalformedResponse
+        }
+    } else if content_len is .Some(cl) {
+        let need_total = body_start + cl
+        while rx.len() < need_total {
+            let n = std.sys.Net.recv(fd, mut rx) catch { _ => fail .ReadFailed }
+            if n == 0 { fail .ReadFailed }
+        }
+        rx.view_of()[body_start..need_total].to_vec()
+    } else {
+        // Read until EOF when no Content-Length and not chunked
+        while true {
+            let n = std.sys.Net.recv(fd, mut rx) catch { _ => break }
+            if n == 0 { break }
+            if rx.len() > 4_194_304 { break }
+        }
+        rx.view_of()[body_start..].to_vec()
+    }
+
+    UpstreamResponse {
+        status,
+        headers: resp_headers,
+        body: body_bytes,
+        upstream_cost,
+        keep_alive: want_keepalive && resp_ka && (content_len.is_some() || is_chunked || status == 204 || status == 304),
+    }
+}
+
+/// Parse `"ip:port"` (IPv4 `127.0.0.1:8080` or IPv6 `[::1]:8080`) into `std.sys.SocketAddr`.
+pub fn parse_socket_addr(addr_str: str) -> Option<std.sys.SocketAddr> {
+    let s = addr_str.trim()
+    if s.len() == 0 { return .None }
+    if s.byte(0) == '[' {
+        let close_pos: Option<u64> = .None
+        for i in 1..s.len() {
+            if s.byte(i) == ']' {
+                close_pos = .Some(i)
+                break
+            }
+        }
+        let cp = close_pos ?? return .None
+        if cp + 2 > s.len() || s.byte(cp + 1) != ':' { return .None }
+        let v6 = (try std.sys.Ipv6Addr.parse(s[1..cp])).ok() ?? return .None
+        let port_u64 = (try std.num.parse_u64(s[cp + 2..])).ok() ?? return .None
+        if port_u64 > 65535 { return .None }
+        return .Some(std.sys.SocketAddr.v6(v6, port_u64.to_u16()))
+    }
+    let colon_pos: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == ':' { colon_pos = .Some(i) }
+    }
+    let cp = colon_pos ?? return .None
+    let v4 = (try std.sys.Ipv4Addr.parse(s[0..cp])).ok() ?? return .None
+    let port_u64 = (try std.num.parse_u64(s[cp + 1..])).ok() ?? return .None
+    if port_u64 > 65535 { return .None }
+    .Some(std.sys.SocketAddr.v4(v4, port_u64.to_u16()))
+}
+
+priv fn find_resp_head_end(raw: [u8]) -> Option<u64> {
+    if raw.len() < 4 { return .None }
+    let limit = raw.len() - 3
+    for i in 0..limit {
+        if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn chunked_complete(raw: [u8]) -> bool {
+    if raw.len() < 5 { return false }
+    let limit = raw.len() - 4
+    for i in 0..limit {
+        if raw[i] == '0' && raw[i + 1] == '\r' && raw[i + 2] == '\n' && raw[i + 3] == '\r' && raw[i + 4] == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_upstream_response_head(
+    head: str,
+) -> (u16, Vec<veriprox.core.HeaderPair>, Option<u64>, bool, u64, bool) fails { UpstreamError } {
+    let lines = head.split("\r\n")
+    if lines.len() == 0 { fail .MalformedResponse }
+
+    // Status-Line: HTTP/1.1 200 OK
+    let status_line = lines[0]
+    let parts = status_line.split(" ")
+    if parts.len() < 2 { fail .MalformedResponse }
+    let code_u64 = std.num.parse_u64(parts[1]) catch { _ => fail .MalformedResponse }
+    if code_u64 < 100 || code_u64 > 599 { fail .MalformedResponse }
+    let status = code_u64.to_u16()
+
+    let headers: Vec<veriprox.core.HeaderPair> = []
+    let content_len: Option<u64> = .None
+    let is_chunked: bool = false
+    let upstream_cost: u64 = 0
+    let keep_alive: bool = true
+
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let colon: Option<u64> = .None
+        for j in 0..line.len() {
+            if line.byte(j) == ':' {
+                colon = .Some(j)
+                break
+            }
+        }
+        let cp = colon ?? continue
+        let name = line[0..cp].trim()
+        let value = line[cp + 1..].trim()
+        if veriprox.core.eq_ascii_icase(name, "content-length") {
+            if (try std.num.parse_u64(value)).ok() is .Some(cl) {
+                content_len = .Some(cl)
+            }
+        } else if veriprox.core.eq_ascii_icase(name, "transfer-encoding") {
+            if veriprox.core.contains_ascii_icase(value, "chunked") {
+                is_chunked = true
+            }
+        } else if veriprox.core.eq_ascii_icase(name, "connection") {
+            if veriprox.core.contains_ascii_icase(value, "close") {
+                keep_alive = false
+            }
+        } else if veriprox.core.eq_ascii_icase(name, "x-veriprox-cost") {
+            if (try std.num.parse_u64(value)).ok() is .Some(c) {
+                upstream_cost = c
+            }
+        }
+        headers.push(veriprox.core.HeaderPair { name, value })
+    }
+
+    (status, headers, content_len, is_chunked, upstream_cost, keep_alive)
+}

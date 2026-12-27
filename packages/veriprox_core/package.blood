@@ -1,0 +1,28 @@
+/// `veriprox_core`: compiler-enforced capability-zero (`caps: []`) zero-trust
+/// proxy core. Cannot perform filesystem, network, clock, env, stdio, or FFI I/O.
+///
+/// Houses:
+/// - Canonical `@derive(std.Json)` config with `std.Redacted` secrets & validation
+/// - Strict HTTP/1.1 framing validator (CL+TE smuggling rejection)
+/// - Single-pass O(n) anti-evasion canonicalizer
+/// - `trie.IpTable` (CIDR) + `trie.RadixMap` (path prefix/deny) router & explainer
+/// - Zero-trust peer/tunnel/Access-JWT gates, Host==SNI, header scrubber, linear `RedactedAuditLog`
+/// - Raw TLS ClientHello JA4 & HTTP JA4H client profiler
+/// - Day-0 O(n) zero-ReDoS WAF (prefilter, SQLi/XSS/CMDi/SSRF/traversal, iterative JSON schema, behavioral scorer)
+/// - Anti-agent-swarm shield (`sketch.CountMin`, `sketch.HyperLogLog`, `sketch.Bloom`, `ratelimit.Limiter`, `jsonrpc` MCP guard)
+/// - Sealed `linear struct ForwardPermit` non-bypassable request pipeline & connection state machine
+Package {
+    name: "veriprox_core"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "trie", source: .Blood }
+        Dep { name: "sketch", source: .Blood }
+        Dep { name: "ratelimit", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "jwt", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

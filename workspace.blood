@@ -1,0 +1,17 @@
+/// `veriprox`: idiomatic Blood zero-trust reverse proxy, Day-0 O(n) WAF,
+/// anti-agent-swarm shield, native Cloudflare Tunnel & Day-1 Kubernetes ingress
+/// controller, verified with Blood's `pkg/verify` model checker and Lean 4.
+Workspace {
+    toolchain: "0.0.25"
+    members: [
+        "packages/veriprox_core"
+        "packages/veriprox_tunnel"
+        "packages/veriprox_k8s"
+        "packages/veriprox_server"
+        "packages/veriprox_bench"
+    ]
+    grants: [
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

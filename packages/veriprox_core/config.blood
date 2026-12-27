@@ -1,0 +1,584 @@
+namespace veriprox.core
+
+/// Canonical, agent-friendly JSON configuration for `veriprox`.
+/// Mirrors `examples/standalone.json` and K8s CRD compiler output.
+@derive(std.Json, Eq, Show)
+pub struct ProxyConfig {
+    pub version: str = "v1"
+    pub listeners: ListenersConfig = ListenersConfig {}
+    pub limits: LimitsConfig = LimitsConfig {}
+    pub trust: TrustConfig = TrustConfig {}
+    pub acme: Option<AcmeConfig> = .None
+    pub tunnels: Vec<TunnelConfig> = []
+    pub waf: WafGlobalConfig = WafGlobalConfig {}
+    pub observability: ObservabilityConfig = ObservabilityConfig {}
+    pub routes: Vec<RouteConfig> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ListenersConfig {
+    pub http: Option<str> = .Some("127.0.0.1:8080")
+    pub https: Option<HttpsConfig> = .None
+    pub admin: Option<str> = .Some("127.0.0.1:2019")
+    pub metrics: Option<str> = .Some("127.0.0.1:2020")
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HttpsConfig {
+    pub listen: str = "127.0.0.1:8443"
+    pub enable_http3: bool = false
+    pub quic_listen: Option<str> = .None
+    pub alt_svc_max_age: u64 = 86400
+    pub self_signed_dev: bool = true
+    pub cert_pem_path: Option<str> = .None
+    pub key_pem_path: Option<str> = .None
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct LimitsConfig {
+    pub max_header_bytes: u64 = 16384
+    pub max_header_count: u64 = 64
+    pub max_request_line_bytes: u64 = 8192
+    pub max_body_bytes: u64 = 2097152
+    pub max_chunk_size: u64 = 1048576
+    pub max_keepalive_requests: u64 = 1000
+    pub max_connections: u64 = 4096
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TrustConfig {
+    pub owner_cidrs: Vec<str> = ["127.0.0.1/32", "::1/128"]
+    pub internal_cidrs: Vec<str> = ["127.0.0.1/32", "::1/128", "10.0.0.0/8"]
+    pub tunnel_cidrs: Vec<str> = ["127.0.0.1/32", "::1/128"]
+    pub never_public_hosts: Vec<str> = [
+        "admin.",
+        "k8s-api.",
+        "prometheus.",
+        "alertmanager.",
+        "pgadmin.",
+        "metrics.",
+    ]
+    pub extra_redacted_headers: Vec<str> = []
+    pub extra_redacted_query_params: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AcmeConfig {
+    pub provider: str = "cloudflare_dns01"
+    pub email: str = ""
+    pub directory_url: str = "https://acme-v02.api.letsencrypt.org/directory"
+    pub domains: Vec<str> = []
+    pub dns_token_env: str = "CLOUDFLARE_DNS_API_TOKEN"
+    pub storage_dir: str = "/var/lib/veriprox/acme"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TunnelConfig {
+    pub name: str
+    pub tunnel_id: str
+    pub account_tag: str = ""
+    pub tunnel_secret_env: str = "CLOUDFLARE_TUNNEL_SECRET"
+    pub transport: str = "quic"
+    pub ha_connections: u64 = 4
+    pub private_hostnames: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WafGlobalConfig {
+    pub enabled: bool = true
+    pub default_action: str = "block"
+    pub throttle_threshold: u32 = 40
+    pub block_threshold: u32 = 70
+    pub abort_threshold: u32 = 100
+    pub max_behavior_entries: u64 = 8192
+    pub max_trace_entries: u64 = 512
+    pub max_inspect_bytes: u64 = 65536
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ObservabilityConfig {
+    pub metrics_allowed_cidrs: Vec<str> = ["127.0.0.1/32", "::1/128", "10.0.0.0/8"]
+    pub emit_access_logs: bool = true
+    pub drop_healthcheck_2xx_paths: Vec<str> = ["/healthz", "/readyz", "/health"]
+    pub graceful_shutdown_secs: u64 = 15
+    pub loki_push_url: Option<str> = .None
+}
+
+/// Gate descriptor in JSON (`type` = `"public" | "owner_only" | "internal_only" | "tunnel_only" | "access_gated"`).
+@derive(std.Json, Eq, Show)
+pub struct SecurityGateConfig {
+    pub r#type: str = "owner_only"
+    pub team_name: Option<str> = .None
+    pub aud_tags: Vec<str> = []
+    pub require_tunnel: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JsonSchemaConfig {
+    pub allowed_content_types: Vec<str> = []
+    pub max_json_depth: u64 = 16
+    pub max_json_keys: u64 = 256
+    pub max_body_bytes: u64 = 2097152
+    pub block_proto_pollution: bool = true
+    pub reject_duplicate_query_params: bool = true
+    pub required_headers: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RouteWafConfig {
+    pub enabled: bool = true
+    pub mode: str = "block"
+    pub schema: Option<JsonSchemaConfig> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpPolicyConfig {
+    pub enabled: bool = false
+    pub allowed_tools: Vec<str> = []
+    pub denied_tools: Vec<str> = []
+    pub max_body_bytes: u64 = 262144
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SwarmConfig {
+    pub enabled: bool = false
+    pub max_in_flight: u64 = 64
+    pub max_principal_in_flight: u64 = 8
+    pub request_cost: u64 = 1
+    pub principal_budget_per_window: u64 = 500
+    pub window_secs: u64 = 60
+    pub loop_detect_max_repeats: u64 = 5
+    pub global_anomaly_error_ratio_pct: u64 = 50
+    pub trap_paths: Vec<str> = []
+    pub mask_errors_under_pressure: bool = true
+    pub tarpit_delay_ms: u64 = 250
+    pub mcp: Option<McpPolicyConfig> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UpstreamConfig {
+    pub endpoints: Vec<str> = []
+    pub keepalive: bool = true
+    pub flush_immediately: bool = false
+    pub response_header_timeout_ms: u64 = 30000
+    pub health_check_path: Option<str> = .None
+    pub expected_sni: Option<str> = .None
+    pub pinned_ca_pem_path: Option<str> = .None
+    pub client_cert_pem_path: Option<str> = .None
+    pub client_key_pem_path: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RedirectConfig {
+    pub status: u16 = 301
+    pub target: str
+    pub preserve_path_query: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RouteConfig {
+    pub id: str
+    pub hosts: Vec<str> = []
+    pub path_prefixes: Vec<str> = ["/"]
+    pub deny_paths: Vec<str> = []
+    pub methods: Vec<str> = []
+    pub gate: SecurityGateConfig = SecurityGateConfig {}
+    pub require_host_eq_sni: bool = true
+    pub scrub_identity_headers: bool = true
+    pub waf: Option<RouteWafConfig> = .None
+    pub swarm: Option<SwarmConfig> = .None
+    pub upstream: Option<UpstreamConfig> = .None
+    pub redirect: Option<RedirectConfig> = .None
+    pub response_headers: Vec<HeaderPair> = []
+}
+
+/// Secret value wrapped in `std.Redacted<str>` so formatting or logging a
+/// runtime credential never leaks plaintext bytes.
+pub struct RuntimeSecret {
+    pub name: str
+    pub value: std.Redacted<str>
+}
+
+pub fn RuntimeSecret.new(name: str, move secret: str) -> RuntimeSecret {
+    RuntimeSecret { name: name.clone(), value: std.Redacted.new(move secret) }
+}
+
+/// Structured machine-readable config validation diagnostic for agents & CI.
+@derive(std.Json, Eq, Show)
+pub struct ValidationIssue {
+    pub path: str
+    pub code: str
+    pub message: str
+}
+
+/// Summary returned by `--validate` and `POST /load` on failure.
+@derive(std.Json, Eq, Show)
+pub struct ValidationReport {
+    pub ok: bool
+    pub issues: Vec<ValidationIssue>
+}
+
+/// Parse canonical JSON into a `ProxyConfig`.
+pub fn parse_config_json(text: str) -> ProxyConfig fails { std.json.Bad } {
+    std.json.decode<ProxyConfig>(text)?
+}
+
+/// Strict validation of a `ProxyConfig` returning all machine-readable issues.
+/// Enforces fail-closed invariants (including `never_public_hosts` protection,
+/// valid CIDRs via `trie.IpNet.parse`, and bounded limits).
+pub fn validate_config(cfg: ProxyConfig) -> ValidationReport {
+    let issues: Vec<ValidationIssue> = []
+
+    if cfg.version != "v1" {
+        issues.push(ValidationIssue {
+            path: "$.version",
+            code: "unsupported_version",
+            message: "version must be \"v1\", got \"${cfg.version}\"",
+        })
+    }
+
+    if cfg.limits.max_header_bytes == 0 || cfg.limits.max_header_bytes > 1_048_576 {
+        issues.push(ValidationIssue {
+            path: "$.limits.max_header_bytes",
+            code: "limit_out_of_range",
+            message: "max_header_bytes must be between 1 and 1048576",
+        })
+    }
+    if cfg.limits.max_header_count == 0 || cfg.limits.max_header_count > 512 {
+        issues.push(ValidationIssue {
+            path: "$.limits.max_header_count",
+            code: "limit_out_of_range",
+            message: "max_header_count must be between 1 and 512",
+        })
+    }
+    if cfg.limits.max_request_line_bytes == 0 || cfg.limits.max_request_line_bytes > 65536 {
+        issues.push(ValidationIssue {
+            path: "$.limits.max_request_line_bytes",
+            code: "limit_out_of_range",
+            message: "max_request_line_bytes must be between 1 and 65536",
+        })
+    }
+    if cfg.limits.max_connections == 0 {
+        issues.push(ValidationIssue {
+            path: "$.limits.max_connections",
+            code: "limit_out_of_range",
+            message: "max_connections must be >= 1",
+        })
+    }
+
+    // Validate all CIDR lists via `trie.IpNet.parse`
+    validate_cidr_list("$.trust.owner_cidrs", cfg.trust.owner_cidrs, mut issues)
+    validate_cidr_list("$.trust.internal_cidrs", cfg.trust.internal_cidrs, mut issues)
+    validate_cidr_list("$.trust.tunnel_cidrs", cfg.trust.tunnel_cidrs, mut issues)
+    validate_cidr_list("$.observability.metrics_allowed_cidrs", cfg.observability.metrics_allowed_cidrs, mut issues)
+
+    // Validate global WAF thresholds
+    if cfg.waf.throttle_threshold > cfg.waf.block_threshold
+        || cfg.waf.block_threshold > cfg.waf.abort_threshold
+    {
+        issues.push(ValidationIssue {
+            path: "$.waf",
+            code: "invalid_thresholds",
+            message: "WAF thresholds must satisfy throttle <= block <= abort",
+        })
+    }
+    if !is_valid_waf_action(cfg.waf.default_action) {
+        issues.push(ValidationIssue {
+            path: "$.waf.default_action",
+            code: "invalid_waf_action",
+            message: "default_action must be one of allow, shadow_log, throttle, block, abort",
+        })
+    }
+
+    // Validate tunnels
+    let seen_tunnels: Set<str> = Set.new()
+    for i in 0..cfg.tunnels.len() {
+        let t = cfg.tunnels[i]
+        let p = "$.tunnels[$i]"
+        if t.name.is_empty() {
+            issues.push(ValidationIssue { path: "$p.name", code: "empty_name", message: "tunnel name must not be empty" })
+        } else if !seen_tunnels.insert(t.name.clone()) {
+            issues.push(ValidationIssue { path: "$p.name", code: "duplicate_tunnel", message: "duplicate tunnel name \"${t.name}\"" })
+        }
+        if t.tunnel_id.is_empty() {
+            issues.push(ValidationIssue { path: "$p.tunnel_id", code: "empty_tunnel_id", message: "tunnel_id must not be empty" })
+        }
+        if t.ha_connections == 0 || t.ha_connections > 16 {
+            issues.push(ValidationIssue { path: "$p.ha_connections", code: "invalid_ha_count", message: "ha_connections must be 1..=16" })
+        }
+        if t.transport != "quic" && t.transport != "http2" {
+            issues.push(ValidationIssue { path: "$p.transport", code: "invalid_transport", message: "transport must be \"quic\" or \"http2\"" })
+        }
+    }
+
+    // Validate routes
+    let seen_routes: Set<str> = Set.new()
+    for i in 0..cfg.routes.len() {
+        let r = cfg.routes[i]
+        let p = "$.routes[$i]"
+        if r.id.is_empty() {
+            issues.push(ValidationIssue { path: "$p.id", code: "empty_route_id", message: "route id must not be empty" })
+        } else if !seen_routes.insert(r.id.clone()) {
+            issues.push(ValidationIssue { path: "$p.id", code: "duplicate_route_id", message: "duplicate route id \"${r.id}\"" })
+        }
+
+        if r.hosts.is_empty() {
+            issues.push(ValidationIssue { path: "$p.hosts", code: "empty_hosts", message: "route must specify at least one host" })
+        }
+        if r.path_prefixes.is_empty() {
+            issues.push(ValidationIssue { path: "$p.path_prefixes", code: "empty_path_prefixes", message: "route must specify at least one path_prefix" })
+        }
+        for j in 0..r.path_prefixes.len() {
+            if !r.path_prefixes[j].starts_with("/") {
+                issues.push(ValidationIssue {
+                    path: "$p.path_prefixes[$j]",
+                    code: "invalid_path_prefix",
+                    message: "path prefix must start with '/'",
+                })
+            }
+        }
+
+        // Gate validation + fail-closed never_public_hosts check
+        let gt = r.gate.r#type
+        if !is_valid_gate_type(gt) {
+            issues.push(ValidationIssue {
+                path: "$p.gate.type",
+                code: "invalid_gate_type",
+                message: "gate.type must be public, owner_only, internal_only, tunnel_only, or access_gated",
+            })
+        }
+        if gt == "access_gated" {
+            if r.gate.aud_tags.is_empty() {
+                issues.push(ValidationIssue {
+                    path: "$p.gate.aud_tags",
+                    code: "missing_aud_tags",
+                    message: "access_gated route must specify at least one aud_tag",
+                })
+            }
+            let team_ok = match r.gate.team_name {
+                .Some(tn) => !tn.is_empty()
+                .None => false
+            }
+            if !team_ok {
+                issues.push(ValidationIssue {
+                    path: "$p.gate.team_name",
+                    code: "missing_team_name",
+                    message: "access_gated route must specify team_name",
+                })
+            }
+        }
+        if gt == "public" {
+            for j in 0..r.hosts.len() {
+                if matches_never_public(r.hosts[j], cfg.trust.never_public_hosts) {
+                    issues.push(ValidationIssue {
+                        path: "$p.hosts[$j]",
+                        code: "never_public_host_violation",
+                        message: "host \"${r.hosts[j]}\" matches trust.never_public_hosts and cannot use gate \"public\"",
+                    })
+                }
+            }
+        }
+
+        // Action validation: exactly one of upstream or redirect
+        let has_upstream = r.upstream.is_some()
+        let has_redirect = r.redirect.is_some()
+        if !has_upstream && !has_redirect {
+            issues.push(ValidationIssue {
+                path: p.clone(),
+                code: "missing_route_target",
+                message: "route must configure either upstream or redirect",
+            })
+        }
+        if has_upstream && has_redirect {
+            issues.push(ValidationIssue {
+                path: p.clone(),
+                code: "conflicting_route_target",
+                message: "route cannot configure both upstream and redirect",
+            })
+        }
+        if r.upstream is .Some(up) {
+            if up.endpoints.is_empty() {
+                issues.push(ValidationIssue {
+                    path: "$p.upstream.endpoints",
+                    code: "empty_upstream_endpoints",
+                    message: "upstream must list at least one endpoint",
+                })
+            }
+        }
+        if r.redirect is .Some(rd) {
+            if rd.status < 300 || rd.status > 399 {
+                issues.push(ValidationIssue {
+                    path: "$p.redirect.status",
+                    code: "invalid_redirect_status",
+                    message: "redirect status must be 3xx",
+                })
+            }
+            if !rd.target.starts_with("https://") && !rd.target.starts_with("http://") && !rd.target.starts_with("/") {
+                issues.push(ValidationIssue {
+                    path: "$p.redirect.target",
+                    code: "invalid_redirect_target",
+                    message: "redirect target must start with https://, http://, or /",
+                })
+            }
+        }
+
+        if r.waf is .Some(rw) {
+            if !is_valid_waf_action(rw.mode) {
+                issues.push(ValidationIssue {
+                    path: "$p.waf.mode",
+                    code: "invalid_waf_action",
+                    message: "route waf.mode must be allow, shadow_log, throttle, block, or abort",
+                })
+            }
+        }
+
+        if r.swarm is .Some(sw) {
+            if sw.enabled && (sw.max_in_flight == 0 || sw.max_principal_in_flight == 0) {
+                issues.push(ValidationIssue {
+                    path: "$p.swarm",
+                    code: "invalid_swarm_limits",
+                    message: "enabled swarm config requires max_in_flight >= 1 and max_principal_in_flight >= 1",
+                })
+            }
+            if sw.enabled && sw.window_secs == 0 {
+                issues.push(ValidationIssue {
+                    path: "$p.swarm.window_secs",
+                    code: "invalid_swarm_window",
+                    message: "swarm window_secs must be >= 1",
+                })
+            }
+        }
+    }
+
+    ValidationReport { ok: issues.is_empty(), issues }
+}
+
+/// Returns a clean default standalone configuration for local sandboxes/tests.
+pub fn default_standalone_config(upstream_addr: str) -> ProxyConfig {
+    ProxyConfig {
+        routes: [
+            RouteConfig {
+                id: "default-api",
+                hosts: ["api.example.com", "localhost", "127.0.0.1"],
+                path_prefixes: ["/"],
+                deny_paths: ["/internal/debug"],
+                methods: ["GET", "POST", "PUT", "DELETE", "HEAD"],
+                gate: SecurityGateConfig { r#type: "public" },
+                require_host_eq_sni: false,
+                scrub_identity_headers: true,
+                waf: .Some(RouteWafConfig { enabled: true, mode: "block" }),
+                upstream: .Some(UpstreamConfig { endpoints: [upstream_addr.clone()] }),
+            },
+        ],
+    }
+}
+
+/// Machine-readable JSON Schema (Draft 2020-12) for `veriprox` configuration.
+pub fn config_json_schema() -> str {
+    r#"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://veriprox.io/schemas/v1/config.schema.json",
+  "title": "Veriprox ProxyConfig v1",
+  "type": "object",
+  "required": ["version", "routes"],
+  "properties": {
+    "version": { "const": "v1" },
+    "listeners": {
+      "type": "object",
+      "properties": {
+        "http": { "type": ["string", "null"] },
+        "https": { "type": ["object", "null"] },
+        "admin": { "type": ["string", "null"] },
+        "metrics": { "type": ["string", "null"] }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "properties": {
+        "max_header_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576 },
+        "max_header_count": { "type": "integer", "minimum": 1, "maximum": 512 },
+        "max_request_line_bytes": { "type": "integer", "minimum": 1, "maximum": 65536 },
+        "max_body_bytes": { "type": "integer", "minimum": 0 },
+        "max_chunk_size": { "type": "integer", "minimum": 1 },
+        "max_keepalive_requests": { "type": "integer", "minimum": 1 },
+        "max_connections": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "trust": {
+      "type": "object",
+      "properties": {
+        "owner_cidrs": { "type": "array", "items": { "type": "string" } },
+        "internal_cidrs": { "type": "array", "items": { "type": "string" } },
+        "tunnel_cidrs": { "type": "array", "items": { "type": "string" } },
+        "never_public_hosts": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "waf": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "default_action": { "enum": ["allow", "shadow_log", "throttle", "block", "abort"] },
+        "throttle_threshold": { "type": "integer", "minimum": 0, "maximum": 1000 },
+        "block_threshold": { "type": "integer", "minimum": 0, "maximum": 1000 },
+        "abort_threshold": { "type": "integer", "minimum": 0, "maximum": 1000 }
+      }
+    },
+    "routes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "hosts", "gate"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "hosts": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+          "gate": {
+            "type": "object",
+            "required": ["type"],
+            "properties": {
+              "type": { "enum": ["public", "owner_only", "internal_only", "tunnel_only", "access_gated"] }
+            }
+          }
+        }
+      }
+    }
+  }
+}"#
+}
+
+priv fn validate_cidr_list(path: str, cidrs: Vec<str>, mut issues: Vec<ValidationIssue>) {
+    for i in 0..cidrs.len() {
+        let parsed = try trie.IpNet.parse(cidrs[i])
+        if parsed.is_err() {
+            issues.push(ValidationIssue {
+                path: "$path[$i]",
+                code: "invalid_cidr",
+                message: "invalid CIDR notation: \"${cidrs[i]}\"",
+            })
+        }
+    }
+}
+
+priv fn is_valid_gate_type(s: str) -> bool {
+    s == "public"
+        || s == "owner_only"
+        || s == "internal_only"
+        || s == "tunnel_only"
+        || s == "access_gated"
+}
+
+priv fn is_valid_waf_action(s: str) -> bool {
+    s == "allow"
+        || s == "shadow_log"
+        || s == "throttle"
+        || s == "block"
+        || s == "abort"
+}
+
+priv fn matches_never_public(host: str, patterns: Vec<str>) -> bool {
+    for i in 0..patterns.len() {
+        if starts_with_ascii_icase(host, patterns[i]) {
+            return true
+        }
+    }
+    false
+}

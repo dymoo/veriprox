@@ -1,0 +1,171 @@
+namespace veriprox.server
+
+/// Agent-ready CLI derived automatically via Blood's `@derive(cli.Command)`.
+@derive(cli.Command)
+pub struct CliArgs {
+    @cli.Command(short: "c", help: "Path to canonical JSON ProxyConfig", default: "")
+    pub config: str
+
+    @cli.Command(help: "Validate config JSON and print machine-readable ValidationReport")
+    pub validate: bool
+
+    @cli.Command(help: "Print JSON Schema (Draft 2020-12) for ProxyConfig")
+    pub schema: bool
+
+    @cli.Command(help: "Print self-verified Kubernetes CRD YAML bundle (EdgePolicy, WafPolicy, TunnelRoute)")
+    pub k8s_crds: bool
+
+    @cli.Command(help: "Explain route/gate decision for --explain-host + --explain-path")
+    pub explain_host: str = ""
+
+    @cli.Command(help: "Target path/query for route explanation", default: "/")
+    pub explain_path: str
+
+    @cli.Command(help: "HTTP method for route explanation", default: "GET")
+    pub explain_method: str
+
+    @cli.Command(help: "Transport peer IP for route explanation", default: "127.0.0.1")
+    pub explain_peer: str
+
+    @cli.Command(help: "Run live reverse proxy server")
+    pub serve: bool
+}
+
+/// Dispatch CLI flags using pure `std.sys.Fs` / `std.sys.Stdio` services
+/// (tested deterministically with `provide { std.sys.MemFs, std.sys.Stdio.Capture }`!).
+pub fn run_cli_command(args: CliArgs) -> u8
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    if args.schema {
+        let _ = try std.sys.Stdio.write_out("${veriprox.core.config_json_schema()}\n")
+        return 0
+    }
+
+    if args.k8s_crds {
+        let yaml_doc = veriprox.k8s.emit_crd_yaml_bundle() catch {
+            e => {
+                std.sys.Stdio.eprintln("veriprox: failed to emit CRDs: $e")
+                return 1
+            }
+        }
+        let _ = try std.sys.Stdio.write_out(yaml_doc)
+        return 0
+    }
+
+    if args.config.is_empty() {
+        std.sys.Stdio.eprintln("veriprox ${veriprox.core.version()}: pass --schema, --k8s-crds, or --config <PATH> [--validate | --explain-host <HOST> | --serve]")
+        return 2
+    }
+
+    let raw = std.sys.Fs.read_text(args.config) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"read_config_failed\",\"path\":\"$path\"}")
+            return 1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"invalid_utf8\"}")
+            return 1
+        }
+    }
+
+    let cfg = veriprox.core.parse_config_json(raw) catch {
+        e => {
+            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"invalid_json\",\"detail\":\"$e\"}")
+            return 1
+        }
+    }
+
+    if args.validate {
+        let report = veriprox.core.validate_config(cfg)
+        let _ = try std.sys.Stdio.write_out("${std.json.encode(report)}\n")
+        return if report.ok { 0 } else { 1 }
+    }
+
+    if !args.explain_host.is_empty() {
+        let router = veriprox.core.CompiledRouter.compile(cfg) catch {
+            e => {
+                std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"compile_failed\",\"detail\":\"$e\"}")
+                return 1
+            }
+        }
+        let expl = router.explain(
+            args.explain_host,
+            args.explain_path,
+            args.explain_method,
+            args.explain_peer,
+            .Some(veriprox.core.strip_host_port(args.explain_host)),
+            false,
+            .None,
+        )
+        let _ = try std.sys.Stdio.write_out("${std.json.encode(expl)}\n")
+        return 0
+    }
+
+    // Validate before signaling caller to launch server
+    let report = veriprox.core.validate_config(cfg)
+    if !report.ok {
+        let _ = try std.sys.Stdio.write_out("${std.json.encode(report)}\n")
+        return 1
+    }
+    0
+}
+
+/// Binary entry point (`veriprox.server.main`).
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = cli.parse<CliArgs>(std.os.args()) catch {
+            u => return cli.report(u)
+        }
+
+        if !args.serve {
+            return run_cli_command(args)
+        }
+
+        if args.config.is_empty() {
+            std.sys.Stdio.eprintln("veriprox --serve requires --config <PATH>")
+            return 2
+        }
+
+        let raw = std.sys.Fs.read_text(args.config) catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("veriprox: failed to read config: $path")
+                return 1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("veriprox: config file is not valid UTF-8")
+                return 1
+            }
+        }
+        let cfg = veriprox.core.parse_config_json(raw) catch {
+            e => {
+                std.sys.Stdio.eprintln("veriprox: invalid JSON config: $e")
+                return 1
+            }
+        }
+
+        let sip_key = std.crypto.SipKey.random() catch {
+            _ => std.crypto.SipKey.from_bytes(b"veriprox-dev-key")
+        }
+
+        if cfg.observability.emit_access_logs {
+            provide { AuditSink.Stderr } {
+                run_server(cfg, sip_key) catch {
+                    veriprox.core.RouterCompileError.InvalidCidr { cidr } => { std.sys.Stdio.eprintln("invalid cidr: $cidr"); return 1 }
+                    veriprox.core.RouterCompileError.InvalidConfig { reason } => { std.sys.Stdio.eprintln("invalid config: $reason"); return 1 }
+                    std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("io error: $path"); return 1 }
+                    _ => { std.sys.Stdio.eprintln("veriprox server initialization failed"); return 1 }
+                }
+            }
+        } else {
+            provide { AuditSink.Null } {
+                run_server(cfg, sip_key) catch {
+                    veriprox.core.RouterCompileError.InvalidCidr { cidr } => { std.sys.Stdio.eprintln("invalid cidr: $cidr"); return 1 }
+                    veriprox.core.RouterCompileError.InvalidConfig { reason } => { std.sys.Stdio.eprintln("invalid config: $reason"); return 1 }
+                    std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("io error: $path"); return 1 }
+                    _ => { std.sys.Stdio.eprintln("veriprox server initialization failed"); return 1 }
+                }
+            }
+        }
+        0
+    }
+}

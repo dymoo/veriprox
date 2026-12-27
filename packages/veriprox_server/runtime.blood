@@ -1,0 +1,90 @@
+namespace veriprox.server
+
+/// Atomic mutable core state held behind a `Shared<Mutex<RuntimeState>>`.
+/// Enables zero-downtime config swaps (`POST /load`, `PATCH /config`) with
+/// automatic rollback on validation or compilation errors.
+pub struct RuntimeState {
+    pub router: veriprox.core.CompiledRouter
+    pub waf_state: veriprox.core.WafState
+    pub swarm: veriprox.core.SwarmShield
+    pub generation: u64
+    pub rr_counter: u64
+    pub healthy_endpoints: Map<str, bool>
+    pub sip_key: std.crypto.SipKey
+}
+
+pub fn RuntimeState.from_config(
+    cfg: veriprox.core.ProxyConfig,
+    sip_key: std.crypto.SipKey,
+    seed: u64,
+) -> RuntimeState fails { veriprox.core.RouterCompileError, sketch.Error } {
+    let router = veriprox.core.CompiledRouter.compile(cfg)?
+    let waf_state = veriprox.core.WafState.new(
+        sip_key,
+        cfg.waf.max_behavior_entries,
+        cfg.waf.max_trace_entries,
+    )
+    let swarm = veriprox.core.SwarmShield.new(sip_key, seed)?
+    RuntimeState {
+        router,
+        waf_state,
+        swarm,
+        generation: 1,
+        rr_counter: 0,
+        healthy_endpoints: Map.new(),
+        sip_key,
+    }
+}
+
+/// Atomically validate, compile, and swap in `new_cfg`.
+/// On ANY validation or compile failure, the previous `router` remains untouched
+/// (100% atomic rollback) and structured `ValidationReport` issues are returned.
+pub fn RuntimeState.reload(
+    mut st: RuntimeState,
+    new_cfg: veriprox.core.ProxyConfig,
+) -> Result<u64, veriprox.core.ValidationReport> {
+    let report = veriprox.core.validate_config(new_cfg)
+    if !report.ok {
+        return .Err(report)
+    }
+    let next_router = match try veriprox.core.CompiledRouter.compile(new_cfg) {
+        .Ok(r) => r
+        .Err(e) => {
+            return .Err(veriprox.core.ValidationReport {
+                ok: false,
+                issues: [veriprox.core.ValidationIssue {
+                    path: "$",
+                    code: "router_compile_error",
+                    message: "$e",
+                }],
+            })
+        }
+    }
+    st.router = move next_router
+    st.generation += 1
+    .Ok(st.generation)
+}
+
+/// Pick the next healthy upstream endpoint using round-robin selection.
+pub fn RuntimeState.pick_endpoint(mut st: RuntimeState, endpoints: [str]) -> Option<str> {
+    if endpoints.len() == 0 { return .None }
+    let start = st.rr_counter % endpoints.len()
+    st.rr_counter += 1
+
+    // Prefer endpoints marked healthy (or not yet probed)
+    for offset in 0..endpoints.len() {
+        let idx = (start + offset) % endpoints.len()
+        let ep = endpoints[idx]
+        let is_healthy = st.healthy_endpoints.get_cloned(ep) ?? true
+        if is_healthy {
+            return .Some(ep.clone())
+        }
+    }
+    // Fail-open fallback to round-robin if all endpoints transiently failed probes
+    .Some(endpoints[start].clone())
+}
+
+/// Mark an upstream endpoint healthy or unhealthy (called by active health prober).
+pub fn RuntimeState.set_endpoint_health(mut st: RuntimeState, endpoint: str, healthy: bool) {
+    st.healthy_endpoints.insert(endpoint.clone(), healthy)
+}

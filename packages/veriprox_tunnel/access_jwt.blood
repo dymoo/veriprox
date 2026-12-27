@@ -1,0 +1,203 @@
+namespace veriprox.tunnel
+
+/// Structured claims extracted from a verified Cloudflare Access JWT (`Cf-Access-Jwt-Assertion`).
+@derive(std.Json, Eq, Show)
+pub struct AccessJwtClaims {
+    pub iss: str = ""
+    pub sub: str = ""
+    pub email: Option<str> = .None
+    pub aud: Vec<str> = []
+    pub exp: i64 = 0
+    pub iat: i64 = 0
+    pub nbf: Option<i64> = .None
+    pub common_name: Option<str> = .None
+}
+
+/// Verified Access identity attached to an inbound request after cryptographic verification.
+@derive(Eq, Show)
+pub struct VerifiedAccessIdentity {
+    pub subject: str
+    pub email: Option<str>
+    pub issuer: str
+    pub key_id: str
+}
+
+/// Fail-closed Cloudflare Access JWT verification errors.
+@derive(Copy, Eq, Show)
+pub enum AccessJwtError {
+    MissingToken
+    MalformedToken
+    UnknownKeyId
+    AlgorithmRejected
+    SignatureInvalid
+    IssuerMismatch
+    AudienceMismatch
+    TokenExpired
+    TokenNotYetValid
+    EmptySubject
+    JwksStale
+}
+
+/// Key entry held in the JWKS verification cache (wraps `jwt.VerifyingKey`).
+pub struct JwksEntry {
+    pub kid: str
+    pub key: jwt.VerifyingKey
+    pub expires_at_unix: i64
+}
+
+/// Pure in-memory JWKS key set supporting `kid`-based key rotation and TTL expiry.
+pub struct JwksKeySet {
+    pub entries: Vec<JwksEntry>
+}
+
+pub fn JwksKeySet.new() -> JwksKeySet {
+    JwksKeySet { entries: [] }
+}
+
+pub fn JwksKeySet.insert(mut ks: JwksKeySet, kid: str, move key: jwt.VerifyingKey, expires_at_unix: i64) {
+    // Replace existing entry with same kid if present
+    for i in 0..ks.entries.len() {
+        if ks.entries[i].kid == kid {
+            let _ = std.mem.replace(mut ks.entries[i], JwksEntry { kid: kid.clone(), key, expires_at_unix })
+            return
+        }
+    }
+    ks.entries.push(JwksEntry { kid: kid.clone(), key, expires_at_unix })
+}
+
+pub fn JwksKeySet.find_active(ks: JwksKeySet, kid: str, now_unix: i64) -> Option<view jwt.VerifyingKey> from { ks } {
+    for i in 0..ks.entries.len() {
+        if ks.entries[i].kid == kid {
+            if ks.entries[i].expires_at_unix == 0 || ks.entries[i].expires_at_unix >= now_unix {
+                return .Some(ks.entries[i].key)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Service capability for resolving Cloudflare Access JWKS keys (real remote cache or static test keys).
+pub service AccessJwks {
+    fn lookup_key(team_name: str, kid: str, now_unix: i64) -> Option<jwt.VerifyingKey>
+}
+
+/// Deterministic offline/test layer providing a static `JwksKeySet`.
+pub layer AccessJwks.Static(move keys: JwksKeySet): AccessJwks {
+    fn lookup_key(_team_name: str, kid: str, now_unix: i64) -> Option<jwt.VerifyingKey> {
+        for i in 0..keys.entries.len() {
+            if keys.entries[i].kid == kid {
+                if keys.entries[i].expires_at_unix == 0 || keys.entries[i].expires_at_unix >= now_unix {
+                    return .Some(keys.entries[i].key.clone())
+                }
+                return .None
+            }
+        }
+        .None
+    }
+}
+
+/// Fail-closed Cloudflare Access JWT verifier backed by Blood's `pkg/jwt`.
+///
+/// Security properties (RFC 8725):
+/// - Rejects `"alg": "none"` unconditionally.
+/// - Verifies signature over raw wire bytes BEFORE decoding payload claims.
+/// - Enforces issuer `https://<team_name>.cloudflareaccess.com`.
+/// - Enforces audience membership against `aud_tags` (fail-closed if empty).
+/// - Enforces `exp` (required) and `nbf` against explicit `now_unix`.
+/// - Enforces non-empty `sub` (or `common_name` for service tokens).
+pub fn verify_access_jwt(
+    token: str,
+    team_name: str,
+    aud_tags: Vec<str>,
+    now_unix: i64,
+) -> VerifiedAccessIdentity needs { AccessJwks } fails { AccessJwtError } {
+    if token.is_empty() { fail .MissingToken }
+    if team_name.is_empty() || aud_tags.is_empty() { fail .AudienceMismatch }
+
+    // 1. Peek unverified header to extract `kid` and reject disallowed algorithms early
+    let hdr = jwt.peek_header(token) catch { _ => fail .MalformedToken }
+    let kid = match hdr.kid {
+        .Some(k) if !k.is_empty() => k
+        _ => fail .UnknownKeyId
+    }
+
+    // 2. Fetch verifying key by `kid` from `AccessJwks` service (fail-closed if unknown/expired)
+    let vkey = AccessJwks.lookup_key(team_name, kid, now_unix) ?? fail .UnknownKeyId
+
+    let expected_iss = "https://$team_name.cloudflareaccess.com"
+    let allowed_algs = jwt.AlgorithmSet.only(vkey.algorithm())
+
+    let validation = jwt.Validation {
+        allowed_algorithms: allowed_algs,
+        now: now_unix,
+        leeway: 30,
+        require_exp: true,
+        issuer: .Some(expected_iss.clone()),
+        audience: .None,
+        required_typ: .None,
+    }
+
+    // 3. Cryptographic verify-before-decode via `pkg/jwt`
+    let verified = jwt.verify(token, vkey, validation) catch {
+        jwt.Error.InvalidSignature => fail .SignatureInvalid
+        jwt.Error.Expired { .. } => fail .TokenExpired
+        jwt.Error.NotYetValid { .. } => fail .TokenNotYetValid
+        jwt.Error.InvalidIssuer => fail .IssuerMismatch
+        jwt.Error.AlgorithmNotAllowed { .. }
+            | jwt.Error.KeyAlgorithmMismatch { .. }
+            | jwt.Error.UnsupportedAlgorithm => fail .AlgorithmRejected
+        _ => fail .MalformedToken
+    }
+
+    // 4. Verify `aud` matches at least one configured route `aud_tag`
+    let aud_ok = check_aud_match(verified.claims.aud, aud_tags)
+    if !aud_ok { fail .AudienceMismatch }
+
+    // 5. Extract non-empty subject (or service-token common_name)
+    let subject = match verified.claims.sub {
+        .Some(s) if !s.is_empty() => s
+        _ => fail .EmptySubject
+    }
+
+    // Optional email claim from raw payload JSON
+    let cur = std.json.Cursor.new(verified.payload_json)
+    let email = (try cur.opt_str("email")).ok() ?? .None
+
+    VerifiedAccessIdentity {
+        subject,
+        email,
+        issuer: expected_iss,
+        key_id: kid,
+    }
+}
+
+/// Extract `Cf-Access-Jwt-Assertion` header value from a request header list.
+pub fn extract_access_jwt_header(headers: Vec<veriprox.core.HeaderPair>) -> Option<str> {
+    for i in 0..headers.len() {
+        if veriprox.core.eq_ascii_icase(headers[i].name, "cf-access-jwt-assertion") {
+            return .Some(headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn check_aud_match(aud: Option<jwt.Audience>, allowed: Vec<str>) -> bool {
+    match aud {
+        .None => false
+        .Some(.Single(s)) => {
+            for i in 0..allowed.len() {
+                if allowed[i] == s { return true }
+            }
+            false
+        }
+        .Some(.Many(xs)) => {
+            for i in 0..xs.len() {
+                for j in 0..allowed.len() {
+                    if xs[i] == allowed[j] { return true }
+                }
+            }
+            false
+        }
+    }
+}

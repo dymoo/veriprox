@@ -19,7 +19,7 @@
     "max_body_bytes": 2097152,
     "max_chunk_size": 1048576,
     "max_keepalive_requests": 1000,
-    "max_connections": 4096
+    "max_connections": 64
   },
   "trust": {
     "owner_cidrs": ["127.0.0.1/32", "::1/128", "192.0.2.0/24"],
@@ -91,7 +91,6 @@
           "max_body_bytes": 2097152,
           "block_proto_pollution": true,
           "reject_duplicate_query_params": true,
-          "query_param_types": {},
           "required_headers": []
         }
       },
@@ -106,7 +105,13 @@
         "global_anomaly_error_ratio_pct": 50,
         "trap_paths": ["/.env", "/wp-admin"],
         "mask_errors_under_pressure": true,
-        "tarpit_delay_ms": 250
+        "tarpit_delay_ms": 250,
+        "mcp": {
+          "enabled": true,
+          "allowed_tools": ["search_docs", "get_status"],
+          "denied_tools": ["exec_shell", "delete_database"],
+          "max_body_bytes": 262144
+        }
       },
       "upstream": {
         "endpoints": ["127.0.0.1:9001"],
@@ -114,11 +119,11 @@
         "flush_immediately": true,
         "response_header_timeout_ms": 30000
       },
-      "response_headers": {
-        "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
-        "X-Content-Type-Options": "nosniff",
-        "Referrer-Policy": "no-referrer"
-      }
+      "response_headers": [
+        { "name": "Strict-Transport-Security", "value": "max-age=31536000; includeSubDomains" },
+        { "name": "X-Content-Type-Options", "value": "nosniff" },
+        { "name": "Referrer-Policy", "value": "no-referrer" }
+      ]
     },
     {
       "id": "access-portal-app",

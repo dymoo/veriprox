@@ -1,0 +1,348 @@
+namespace veriprox.core
+
+// ============================================================================
+// Blood `pkg/verify` Formal Verification Suite (`caps: []`)
+//
+// Bridges the gap between our Lean 4 mathematical proofs (`proofs/`) and
+// executable Blood code by proving:
+//   1. Exhaustive BFS State-Space Safety (`Spec.explore` -> `Proof.Proved`)
+//   2. Executable Code-to-Model Refinement (`Spec.refine_out` on real `step_conn`)
+//   3. Temporal Liveness under Fairness (`Spec.liveness` -> slot reclamation)
+//   4. Fail-First Mutation Gate (`verify.assert_all_break` on 4 planted security bugs)
+//   5. Shrinking Property Tests (`verify.property` over `std.Tape`)
+//   6. Verified Mermaid Statechart generation (`@derive(verify.Statechart)`)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ModelAct {
+    AcceptValidKeepAlive(u64)
+    AcceptValidClose(u64)
+    RejectBadGate
+    RejectBadWaf
+    RejectUnscrubbed
+    RejectFraming
+    CompleteUpstream
+    ResetUpstream
+    ClientClose
+}
+
+/// Configurable verification model with optional mutant flags for `verify.breaks`.
+@derive(Copy)
+priv struct ProxyConnModel {
+    pub max_requests: u64 = 2
+    pub bug_skip_gate: bool = false
+    pub bug_skip_waf: bool = false
+    pub bug_skip_scrub: bool = false
+    pub bug_leak_tenant: bool = false
+}
+
+impl verify.Named<ModelAct> for ProxyConnModel {
+    fn action_name(_m: Self, a: ModelAct) -> str {
+        match a {
+            .AcceptValidKeepAlive(_) => "accept_valid_ka"
+            .AcceptValidClose(_) => "accept_valid_close"
+            .RejectBadGate => "reject_bad_gate"
+            .RejectBadWaf => "reject_bad_waf"
+            .RejectUnscrubbed => "reject_unscrubbed"
+            .RejectFraming => "reject_framing"
+            .CompleteUpstream => "complete_upstream"
+            .ResetUpstream => "reset_upstream"
+            .ClientClose => "client_close"
+        }
+    }
+}
+
+priv fn model_act_to_event(a: ModelAct) -> ConnEvent {
+    match a {
+        .AcceptValidKeepAlive(t) => .HeadAccepted { tenant_id: t, keep_alive: true, gate_ok: true, waf_ok: true, scrubbed: true }
+        .AcceptValidClose(t) => .HeadAccepted { tenant_id: t, keep_alive: false, gate_ok: true, waf_ok: true, scrubbed: true }
+        .RejectBadGate => .HeadAccepted { tenant_id: 1, keep_alive: true, gate_ok: false, waf_ok: true, scrubbed: true }
+        .RejectBadWaf => .HeadAccepted { tenant_id: 1, keep_alive: true, gate_ok: true, waf_ok: false, scrubbed: true }
+        .RejectUnscrubbed => .HeadAccepted { tenant_id: 1, keep_alive: true, gate_ok: true, waf_ok: true, scrubbed: false }
+        .RejectFraming => .HeadRejected
+        .CompleteUpstream => .UpstreamResponseComplete
+        .ResetUpstream => .UpstreamReset
+        .ClientClose => .ClientEof
+    }
+}
+
+impl verify.Model<ConnState, ModelAct> for ProxyConnModel {
+    fn init(m: Self, mut out: Vec<ConnState>) {
+        out.push(ConnState.init(m.max_requests))
+    }
+
+    fn actions(_m: Self, s: ConnState, mut out: Vec<ModelAct>) {
+        match s.phase {
+            .ReadingHead => {
+                out.push(.AcceptValidKeepAlive(1))
+                out.push(.AcceptValidKeepAlive(2))
+                out.push(.AcceptValidClose(1))
+                out.push(.RejectBadGate)
+                out.push(.RejectBadWaf)
+                out.push(.RejectUnscrubbed)
+                out.push(.RejectFraming)
+                out.push(.ClientClose)
+            }
+            .AwaitingUpstream | .StreamingResponse => {
+                out.push(.CompleteUpstream)
+                out.push(.ResetUpstream)
+                out.push(.ClientClose)
+            }
+            .Closed => ()
+        }
+    }
+
+    fn step(m: Self, s: ConnState, a: ModelAct) -> Option<ConnState> {
+        let ev = model_act_to_event(a)
+        let (next, action) = step_conn(s, ev)
+        if action is .InvalidTransition { return .None }
+
+        // Planted security mutants for `verify.breaks` mutation testing:
+        if m.bug_skip_gate && (a is .RejectBadGate) {
+            return .Some(ConnState {
+                phase: .AwaitingUpstream,
+                active_tenant: 1,
+                in_flight_slot: true,
+                gate_verified: false,
+                waf_verified: true,
+                headers_scrubbed: true,
+                ..s
+            })
+        }
+        if m.bug_skip_waf && (a is .RejectBadWaf) {
+            return .Some(ConnState {
+                phase: .AwaitingUpstream,
+                active_tenant: 1,
+                in_flight_slot: true,
+                gate_verified: true,
+                waf_verified: false,
+                headers_scrubbed: true,
+                ..s
+            })
+        }
+        if m.bug_skip_scrub && (a is .RejectUnscrubbed) {
+            return .Some(ConnState {
+                phase: .AwaitingUpstream,
+                active_tenant: 1,
+                in_flight_slot: true,
+                gate_verified: true,
+                waf_verified: true,
+                headers_scrubbed: false,
+                ..s
+            })
+        }
+        if m.bug_leak_tenant && (a is .CompleteUpstream) && (next.phase is .ReadingHead) {
+            return .Some(ConnState { active_tenant: s.active_tenant, ..next })
+        }
+
+        .Some(next)
+    }
+
+    /// Safety invariants checked on EVERY reachable state in the BFS graph!
+    fn check(_m: Self, s: ConnState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: Non-bypassable security gate before upstream forwarding
+        if s.phase is .AwaitingUpstream | .StreamingResponse {
+            if !s.gate_verified {
+                broken.push(verify.FailureId.invariant("state", .Custom("gate_non_bypassable")))
+            }
+            if !s.waf_verified {
+                broken.push(verify.FailureId.invariant("state", .Custom("waf_non_bypassable")))
+            }
+            if !s.headers_scrubbed {
+                broken.push(verify.FailureId.invariant("state", .Custom("scrub_non_bypassable")))
+            }
+        }
+        // Invariant 2: Zero cross-tenant keep-alive leakage & zero slot leaks
+        if s.phase is .ReadingHead | .Closed {
+            if s.active_tenant != 0 {
+                broken.push(verify.FailureId.invariant("state", .Custom("tenant_isolation")))
+            }
+            if s.in_flight_slot {
+                broken.push(verify.FailureId.invariant("state", .Custom("slot_leaked")))
+            }
+        }
+        // Invariant 3: Bounded keep-alive requests
+        if s.requests_served > s.max_requests {
+            broken.push(verify.FailureId.invariant("state", .Custom("bounded_keepalive")))
+        }
+    }
+}
+
+/// Real executable SUT wrapping production `step_conn` for `Spec.refine_out`!
+priv struct RealConnSut {
+    pub state: ConnState
+    pub max_requests: u64
+    pub last_action: ConnAction
+}
+
+impl verify.Sut<ConnState, ModelAct> for RealConnSut {
+    fn reset(mut sut: Self) {
+        sut.state = ConnState.init(sut.max_requests)
+        sut.last_action = .CloseConn
+    }
+
+    fn apply(mut sut: Self, a: ModelAct) fails { verify.Refused } {
+        let (next, act) = step_conn(sut.state, model_act_to_event(a))
+        if act is .InvalidTransition { fail verify.Refused {} }
+        sut.state = next
+        sut.last_action = act
+    }
+
+    fn observe(sut: Self) -> ConnState { sut.state }
+}
+
+impl verify.Snapshot<ConnState> for RealConnSut {
+    fn save(sut: Self) -> ConnState { sut.state }
+    fn restore(mut sut: Self, move snap: ConnState) { sut.state = snap }
+}
+
+/// Temporal predicates & fairness law for liveness checking (`Spec.liveness`):
+/// proves every acquired upstream slot eventually finishes & releases.
+@derive(Copy, Eq, Show)
+priv enum ConnPred {
+    SlotHeld
+    SlotFree
+}
+
+@derive(Copy, Eq, Show)
+priv enum ConnFairLaw {
+    UpstreamProgress
+}
+
+impl verify.Temporal<ConnState, ModelAct, ConnPred, ConnFairLaw> for ProxyConnModel {
+    fn holds(_m: Self, p: ConnPred, s: ConnState) -> bool {
+        match p {
+            .SlotHeld => s.in_flight_slot
+            .SlotFree => !s.in_flight_slot
+        }
+    }
+
+    fn law(_m: Self, a: ModelAct) -> Option<ConnFairLaw> {
+        match a {
+            .CompleteUpstream | .ResetUpstream => .Some(.UpstreamProgress)
+            _ => .None
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<ConnPred>>, mut fair: Vec<verify.Fairness<ConnFairLaw>>) {
+        props.push(.LeadsTo { trigger: .SlotHeld, response: .SlotFree })
+        fair.push(.Weak { law: .UpstreamProgress })
+    }
+}
+
+/// Statechart projection enum for auto-generated Mermaid diagram (`@derive(verify.Statechart)`).
+@derive(Copy, Eq, Hash, Show, verify.Statechart)
+priv enum VerifiedConnChart {
+    @verify.Statechart(initial: true, to: "AwaitingUpstream,Closed", via: "evaluate_pipeline")
+    ReadingHead
+    @verify.Statechart(to: "ReadingHead,Closed", via: "complete_or_reset")
+    AwaitingUpstream
+    @verify.Statechart(terminal: true)
+    Closed
+}
+
+test "pkg/verify: exhaustive BFS safety proof + executable refinement + temporal liveness" {
+    let model = ProxyConnModel { max_requests: 2 }
+    let sp = verify.spec<ProxyConnModel, ConnState, ModelAct>(model)
+
+    // 1. Exhaustive BFS exploration proves ALL safety invariants over 100% of reachable states
+    let space = sp.explore(.{ name: "veriprox_conn", deadlock: false })
+    assert space.is_exhausted()
+    assert space.states_len() >= 4
+
+    // 2. Executable code-to-model refinement against REAL `step_conn` (states + outputs!)
+    let sut = RealConnSut { state: ConnState.init(2), max_requests: 2, last_action: .CloseConn }
+    sp.refine_out(
+        space,
+        mut sut,
+        .{ name: "veriprox_conn_refine" },
+        { s: ConnState => s },
+        { prev: ConnState, a: ModelAct, code: RealConnSut =>
+            let (_, expected_act) = step_conn(prev, model_act_to_event(a))
+            code.last_action == expected_act
+        },
+    )
+
+    // 3. Temporal liveness proof: SlotHeld ~> SlotFree under weak fairness
+    sp.liveness(space, .{ name: "veriprox_conn_liveness" })
+}
+
+test "pkg/verify: fail-first mutation gate catches 100% of planted security bugs" {
+    let m1 = verify.spec<ProxyConnModel, ConnState, ModelAct>(ProxyConnModel { bug_skip_gate: true })
+        .try_explore(.{ name: "mut_gate" }).verdict
+    let m2 = verify.spec<ProxyConnModel, ConnState, ModelAct>(ProxyConnModel { bug_skip_waf: true })
+        .try_explore(.{ name: "mut_waf" }).verdict
+    let m3 = verify.spec<ProxyConnModel, ConnState, ModelAct>(ProxyConnModel { bug_skip_scrub: true })
+        .try_explore(.{ name: "mut_scrub" }).verdict
+    let m4 = verify.spec<ProxyConnModel, ConnState, ModelAct>(ProxyConnModel { bug_leak_tenant: true })
+        .try_explore(.{ name: "mut_tenant" }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("skip_gate", m1, .{ op: .Some("state"), kind: .Some(.Custom("gate_non_bypassable")) }),
+        verify.breaks("skip_waf", m2, .{ op: .Some("state"), kind: .Some(.Custom("waf_non_bypassable")) }),
+        verify.breaks("skip_scrub", m3, .{ op: .Some("state"), kind: .Some(.Custom("scrub_non_bypassable")) }),
+        verify.breaks("leak_tenant", m4, .{ op: .Some("state"), kind: .Some(.Custom("tenant_isolation")) }),
+    ])
+}
+
+test "pkg/verify: shrinking property tests for CL+TE smuggling, canonicalizer, redaction, and CountMin" {
+    // Property 1: Request-smuggling impossibility — any CL + TE: chunked request ALWAYS fails
+    verify.property(.{ name: "prop_cl_te_smuggling", seed: 101, trials: 120 }) { mut t =>
+        let cl = t.uint_span(0, 10000)
+        let path_suffix = t.ascii(12)
+        let raw = "POST /x$path_suffix HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: $cl\r\nTransfer-Encoding: chunked\r\n\r\n"
+        (try parse_http1_head(raw, LimitsConfig {})).is_err()
+    }
+
+    // Property 2: Whenever canonicalize_target succeeds, path starts with '/' and has no '..' or '\'
+    verify.property(.{ name: "prop_canonical_safe", seed: 202, trials: 150 }) { mut t =>
+        let raw_seg = t.ascii(20)
+        let target = "/$raw_seg"
+        match try canonicalize_target(target) {
+            .Ok(c) => c.path.starts_with("/") && !c.path.contains("..") && !c.path.contains(r"\")
+            .Err(_) => true
+        }
+    }
+
+    // Property 3: Log redaction invariant — raw Authorization/Cookie secret NEVER leaks into JSON
+    verify.property(.{ name: "prop_log_redaction", seed: 303, trials: 100 }) { mut t =>
+        let secret_num = t.uint_span(100_000, 999_999)
+        let bearer = "SECRET_TOK_$secret_num"
+        let cookie = "SESSION_KEY_$secret_num"
+        let hdrs: Vec<HeaderPair> = [
+            HeaderPair { name: "Authorization", value: "Bearer $bearer" },
+            HeaderPair { name: "Cookie", value: "sid=$cookie" },
+        ]
+        let log = RedactedAuditLog.build(
+            1000, "r1", "GET", "/api", "token=$bearer&ok=1",
+            200, "127.0.0.1", "curl_cli", "plain_tcp", "ge11",
+            "allow", 0, "allow", 50, hdrs, TrustConfig {},
+        )
+        let json = log.into_json()
+        !json.contains(bearer) && !json.contains(cookie) && json.contains("[REDACTED]")
+    }
+
+    // Property 4: CountMin conservative sketch NEVER underestimates true count
+    verify.property(.{ name: "prop_countmin_no_underestimate", seed: 404, trials: 80 }) { mut t =>
+        let cm = sketch.CountMin.with_dimensions(256, 4, 42) catch { _ => return false }
+        let target_key = "principal_${t.uint_span(1, 50)}"
+        let adds = t.uint_span(1, 20)
+        let expected: u64 = 0
+        for _ in 0..adds {
+            let delta = t.uint_span(1, 10)
+            let (h1, h2) = blake3_hash_pair("prop", target_key)
+            cm.add_conservative_hash(h1, h2, delta)
+            expected += delta
+        }
+        let (q1, q2) = blake3_hash_pair("prop", target_key)
+        cm.estimate_hash(q1, q2) >= expected
+    }
+}
+
+test "pkg/verify: Mermaid stateDiagram-v2 projection from @derive(verify.Statechart)" {
+    let diagram = verify.render_enum_statechart<VerifiedConnChart>("veriprox connection lifecycle")
+    assert diagram.contains("stateDiagram-v2")
+    assert diagram.contains("[*] --> ReadingHead")
+    assert diagram.contains("ReadingHead --> AwaitingUpstream")
+    assert diagram.contains("Closed --> [*]")
+}

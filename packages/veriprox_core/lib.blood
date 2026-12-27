@@ -1,0 +1,133 @@
+namespace veriprox.core
+
+pub const VERSION: str = "0.2.0-blood"
+
+pub fn version() -> str { VERSION }
+
+/// An HTTP header name/value pair owned by the core pipeline.
+@derive(Eq, Show, std.Json)
+pub struct HeaderPair {
+    pub name: str
+    pub value: str
+}
+
+/// ASCII lowercase conversion into a fresh `str` (bounded, allocation-clean).
+pub fn to_ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Case-insensitive ASCII equality with zero heap allocation.
+pub fn eq_ascii_icase(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = ascii_lower_byte(a.byte(i))
+        let cb = ascii_lower_byte(b.byte(i))
+        if ca != cb { return false }
+    }
+    true
+}
+
+/// Case-insensitive ASCII prefix test with zero heap allocation.
+pub fn starts_with_ascii_icase(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Case-insensitive ASCII substring search with zero heap allocation.
+pub fn contains_ascii_icase(haystack: str, needle: str) -> bool {
+    if needle.len() == 0 { return true }
+    if haystack.len() < needle.len() { return false }
+    let limit = haystack.len() - needle.len()
+    for i in 0..=limit {
+        let matched: bool = true
+        for j in 0..needle.len() {
+            if ascii_lower_byte(haystack.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+/// Zero-alloc single-byte ASCII lowercasing.
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Decode a single ASCII hex nibble (`0-9`, `a-f`, `A-F`).
+pub fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(10 + (b - 'a')) }
+    if b >= 'A' && b <= 'F' { return .Some(10 + (b - 'A')) }
+    .None
+}
+
+/// Strip an optional `:port` suffix from a Host header value (handling IPv6 `[::1]:443`).
+pub fn strip_host_port(host: str) -> str {
+    let trimmed = host.trim()
+    if trimmed.len() == 0 { return "" }
+    if trimmed.byte(0) == '[' {
+        for i in 1..trimmed.len() {
+            if trimmed.byte(i) == ']' {
+                return trimmed[0..i + 1].clone()
+            }
+        }
+        return trimmed
+    }
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == ':' {
+            return trimmed[0..i].clone()
+        }
+    }
+    trimmed
+}
+
+/// Extract two 64-bit keyed hash lanes from BLAKE3(domain || data) for
+/// collision-resistant sketching (`pkg/sketch` CountMin / HyperLogLog).
+pub fn blake3_hash_pair(domain: str, data: [u8]) -> (u64, u64) {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(domain.len() + 1 + data.len())
+    buf.push_str(domain)
+    buf.push_byte(0)
+    buf.push_bytes(data)
+    let digest: [u8; 32] = std.hash.blake3(buf)
+    let h1 = read_le_u64(digest, 0)
+    let h2 = read_le_u64(digest, 8)
+    (h1, h2)
+}
+
+/// Format the first `n_bytes` of a byte slice as lowercase hex.
+pub fn hex_lower(bytes: [u8], n_bytes: u64) -> str {
+    let count = std.num.min(bytes.len(), n_bytes)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count * 2)
+    let digits: [u8; 16] = b"0123456789abcdef"
+    for i in 0..count {
+        let b = bytes[i]
+        out.push_byte(digits[(b >> 4).to_u64()])
+        out.push_byte(digits[(b & 0x0f).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn read_le_u64(bytes: [u8; 32], offset: u64) -> u64 {
+    let acc: u64 = 0
+    for i in 0..8u64 {
+        acc |= bytes[offset + i].to_u64() << (i * 8)
+    }
+    acc
+}

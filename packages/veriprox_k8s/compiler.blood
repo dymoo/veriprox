@@ -1,0 +1,144 @@
+namespace veriprox.k8s
+
+/// Result of deterministic Kubernetes cluster reconciliation into a `ProxyConfig`.
+@derive(Eq, Show)
+pub struct ReconcileReport {
+    pub config: veriprox.core.ProxyConfig
+    pub validation: veriprox.core.ValidationReport
+    pub routes_compiled: u64
+    pub tunnels_compiled: u64
+    pub endpoints_resolved: u64
+}
+
+/// Pure, deterministic Kubernetes CRD + EndpointSlice compiler.
+/// Maps `EdgePolicy` + `WafPolicy` + `TunnelRoute` + live pod `ServiceEndpoints`
+/// directly into a validated `veriprox.core.ProxyConfig` with zero stale reloads.
+pub fn compile_cluster_snapshot(
+    base: veriprox.core.ProxyConfig,
+    snap: ClusterSnapshot,
+) -> ReconcileReport {
+    let routes: Vec<veriprox.core.RouteConfig> = []
+    let tunnels: Vec<veriprox.core.TunnelConfig> = []
+    let endpoints_resolved: u64 = 0
+
+    // Compile TunnelRoute CRDs
+    for i in 0..snap.tunnel_routes.len() {
+        let tr = snap.tunnel_routes[i]
+        tunnels.push(veriprox.core.TunnelConfig {
+            name: tr.spec.tunnel_name.clone(),
+            tunnel_id: tr.spec.tunnel_id.clone(),
+            account_tag: tr.spec.account_tag.clone(),
+            tunnel_secret_env: tr.spec.tunnel_secret_env.clone(),
+            transport: tr.spec.transport.clone(),
+            ha_connections: tr.spec.ha_connections,
+            private_hostnames: tr.spec.private_hostnames.clone(),
+        })
+    }
+
+    // Compile EdgePolicy CRDs joined with matching WafPolicy & live EndpointSlices
+    for i in 0..snap.edge_policies.len() {
+        let ep = snap.edge_policies[i]
+        let route_id = "${ep.metadata.r#namespace}/${ep.metadata.name}"
+
+        // Find matching WafPolicy in same namespace
+        let matched_waf: Option<veriprox.core.RouteWafConfig> = .None
+        let matched_swarm: Option<veriprox.core.SwarmConfig> = .None
+        for wi in 0..snap.waf_policies.len() {
+            let wp = snap.waf_policies[wi]
+            if wp.metadata.r#namespace == ep.metadata.r#namespace
+                && wp.spec.target_policy_name == ep.metadata.name
+            {
+                matched_waf = .Some(wp.spec.waf.clone())
+                matched_swarm = wp.spec.swarm.clone()
+                break
+            }
+        }
+
+        // Resolve upstream pod IPs from EndpointSlices (fallback to ClusterIP DNS)
+        let upstream_opt: Option<veriprox.core.UpstreamConfig> = if ep.spec.redirect.is_some() {
+            .None
+        } else {
+            let resolved = resolve_service_endpoints(
+                snap.endpoint_slices,
+                ep.metadata.r#namespace,
+                ep.spec.service_name,
+                ep.spec.service_port,
+            )
+            endpoints_resolved += resolved.len()
+            let endpoints: Vec<str> = if !resolved.is_empty() {
+                resolved
+            } else if !ep.spec.service_name.is_empty() {
+                ["${ep.spec.service_name}.${ep.metadata.r#namespace}.svc.cluster.local:${ep.spec.service_port}"]
+            } else {
+                []
+            }
+            .Some(veriprox.core.UpstreamConfig {
+                endpoints,
+                keepalive: ep.spec.keepalive,
+                flush_immediately: ep.spec.flush_immediately,
+                health_check_path: ep.spec.health_check_path.clone(),
+            })
+        }
+
+        routes.push(veriprox.core.RouteConfig {
+            id: route_id,
+            hosts: ep.spec.hosts.clone(),
+            path_prefixes: ep.spec.path_prefixes.clone(),
+            deny_paths: ep.spec.deny_paths.clone(),
+            methods: ep.spec.methods.clone(),
+            gate: ep.spec.gate.clone(),
+            require_host_eq_sni: ep.spec.require_host_eq_sni,
+            scrub_identity_headers: ep.spec.scrub_identity_headers,
+            waf: matched_waf,
+            swarm: matched_swarm,
+            upstream: upstream_opt,
+            redirect: ep.spec.redirect.clone(),
+            response_headers: ep.spec.response_headers.clone(),
+        })
+    }
+
+    let next_cfg = veriprox.core.ProxyConfig {
+        version: base.version.clone(),
+        listeners: base.listeners.clone(),
+        limits: base.limits,
+        trust: base.trust.clone(),
+        acme: base.acme.clone(),
+        tunnels,
+        waf: base.waf.clone(),
+        observability: base.observability.clone(),
+        routes,
+    }
+    let validation = veriprox.core.validate_config(next_cfg)
+
+    ReconcileReport {
+        routes_compiled: next_cfg.routes.len(),
+        tunnels_compiled: next_cfg.tunnels.len(),
+        endpoints_resolved,
+        config: next_cfg,
+        validation,
+    }
+}
+
+priv fn resolve_service_endpoints(
+    slices: Vec<ServiceEndpoints>,
+    ns: str,
+    svc: str,
+    port: u16,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if svc.is_empty() { return out }
+    for i in 0..slices.len() {
+        let s = slices[i]
+        if s.r#namespace == ns && s.service_name == svc {
+            for j in 0..s.ready_addresses.len() {
+                let addr = s.ready_addresses[j]
+                if addr.contains(":") && !addr.starts_with("[") {
+                    out.push("[$addr]:$port")
+                } else {
+                    out.push("$addr:$port")
+                }
+            }
+        }
+    }
+    out
+}

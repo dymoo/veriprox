@@ -1,0 +1,507 @@
+namespace veriprox.core
+
+/// Parsed fields from a raw TLS ClientHello record (RFC 8446 / TLS 1.2+).
+@derive(Eq, Show)
+pub struct TlsClientHello {
+    pub protocol: u8
+    pub max_version: u16
+    pub sni: Option<str>
+    pub alpn_first: str
+    pub cipher_suites: Vec<u16>
+    pub extensions: Vec<u16>
+    pub sig_algs: Vec<u16>
+    pub ja4: str
+}
+
+/// High-level client classification combining TLS JA4, HTTP JA4H, and User-Agent.
+@derive(Copy, Eq, Show)
+pub enum ClientClass {
+    VerifiedBrowser
+    SpoofedBrowserUa
+    PythonAgent
+    NodeAgent
+    GoClient
+    CurlCli
+    HeadlessAutomation
+    AiAgentCrawler
+    UnknownBot
+}
+
+pub fn ClientClass.as_str(c: ClientClass) -> str {
+    match c {
+        .VerifiedBrowser => "verified_browser"
+        .SpoofedBrowserUa => "spoofed_browser_ua"
+        .PythonAgent => "python_agent"
+        .NodeAgent => "node_agent"
+        .GoClient => "go_client"
+        .CurlCli => "curl_cli"
+        .HeadlessAutomation => "headless_automation"
+        .AiAgentCrawler => "ai_agent_crawler"
+        .UnknownBot => "unknown_bot"
+    }
+}
+
+/// Complete client fingerprint & risk profile computed per request.
+@derive(Eq, Show, std.Json)
+pub struct ClientProfile {
+    pub client_class: str
+    pub ja4: str
+    pub ja4h: str
+    pub sni: Option<str>
+    pub risk_bonus: u32
+    pub spoofed_ua: bool
+}
+
+/// Parse a raw TLS record containing a ClientHello handshake message and compute JA4.
+/// Pure `O(n)` bounded byte parser with zero `unsafe`.
+pub fn parse_tls_client_hello(raw: [u8]) -> Option<TlsClientHello> {
+    // TLS record header: 5 bytes (type=0x16 Handshake, legacy_ver u16, rec_len u16)
+    if raw.len() < 43 { return .None }
+    if raw[0] != 0x16 { return .None }
+    let rec_len = read_be_u16(raw, 3).to_u64()
+    if 5 + rec_len > raw.len() { return .None }
+    let end = 5 + rec_len
+
+    // Handshake header: type=0x01 ClientHello, length u24
+    if 5 + 4 > end { return .None }
+    if raw[5] != 0x01 { return .None }
+    let hs_len: u64 = (raw[6].to_u64() << 16) | (raw[7].to_u64() << 8) | raw[8].to_u64()
+    let pos: u64 = 9
+    let hs_end = pos + hs_len
+    if hs_end > end { return .None }
+
+    // Legacy version (2) + Random (32)
+    if pos + 34 > hs_end { return .None }
+    let legacy_ver = read_be_u16(raw, pos)
+    pos += 34
+
+    // Session ID
+    if pos + 1 > hs_end { return .None }
+    let sid_len = raw[pos].to_u64()
+    pos += 1
+    if pos + sid_len > hs_end { return .None }
+    pos += sid_len
+
+    // Cipher suites
+    if pos + 2 > hs_end { return .None }
+    let cs_len = read_be_u16(raw, pos).to_u64()
+    pos += 2
+    if cs_len % 2 != 0 || pos + cs_len > hs_end { return .None }
+    let cipher_suites: Vec<u16> = []
+    let ci: u64 = 0
+    while ci < cs_len {
+        let cs = read_be_u16(raw, pos + ci)
+        if !is_grease(cs) {
+            cipher_suites.push(cs)
+        }
+        ci += 2
+    }
+    pos += cs_len
+
+    // Compression methods
+    if pos + 1 > hs_end { return .None }
+    let comp_len = raw[pos].to_u64()
+    pos += 1
+    if pos + comp_len > hs_end { return .None }
+    pos += comp_len
+
+    // Extensions (optional)
+    let extensions: Vec<u16> = []
+    let sig_algs: Vec<u16> = []
+    let sni: Option<str> = .None
+    let alpn_first: str = "00"
+    let max_version: u16 = legacy_ver
+
+    if pos + 2 <= hs_end {
+        let ext_total = read_be_u16(raw, pos).to_u64()
+        pos += 2
+        let ext_end = pos + ext_total
+        if ext_end > hs_end { return .None }
+
+        while pos + 4 <= ext_end {
+            let etype = read_be_u16(raw, pos)
+            let elen = read_be_u16(raw, pos + 2).to_u64()
+            pos += 4
+            if pos + elen > ext_end { return .None }
+
+            if !is_grease(etype) {
+                extensions.push(etype)
+            }
+
+            if etype == 0x0000 && elen >= 5 {
+                // server_name extension (SNI)
+                let list_len = read_be_u16(raw, pos).to_u64()
+                if list_len + 2 <= elen && raw[pos + 2] == 0x00 {
+                    let name_len = read_be_u16(raw, pos + 3).to_u64()
+                    if 5 + name_len <= elen {
+                        if (try std.text.from_utf8_slice(raw[pos + 5..pos + 5 + name_len])).ok() is .Some(host) {
+                            sni = .Some(host)
+                        }
+                    }
+                }
+            } else if etype == 0x0010 && elen >= 3 {
+                // ALPN
+                let list_len = read_be_u16(raw, pos).to_u64()
+                if list_len + 2 <= elen {
+                    let proto_len = raw[pos + 2].to_u64()
+                    if proto_len > 0 && 3 + proto_len <= elen {
+                        if (try std.text.from_utf8_slice(raw[pos + 3..pos + 3 + proto_len])).ok() is .Some(proto) {
+                            alpn_first = ja4_alpn_pair(proto)
+                        }
+                    }
+                }
+            } else if etype == 0x002b && elen >= 3 {
+                // supported_versions
+                let vlen = raw[pos].to_u64()
+                if 1 + vlen <= elen && vlen % 2 == 0 {
+                    let vi: u64 = 0
+                    while vi < vlen {
+                        let v = read_be_u16(raw, pos + 1 + vi)
+                        if !is_grease(v) && v > max_version {
+                            max_version = v
+                        }
+                        vi += 2
+                    }
+                }
+            } else if etype == 0x000d && elen >= 2 {
+                // signature_algorithms
+                let slen = read_be_u16(raw, pos).to_u64()
+                if 2 + slen <= elen && slen % 2 == 0 {
+                    let si: u64 = 0
+                    while si < slen {
+                        sig_algs.push(read_be_u16(raw, pos + 2 + si))
+                        si += 2
+                    }
+                }
+            }
+            pos += elen
+        }
+    }
+
+    let ja4 = compute_ja4(max_version, sni.is_some(), alpn_first, cipher_suites, extensions, sig_algs)
+
+    .Some(TlsClientHello {
+        protocol: 't',
+        max_version,
+        sni,
+        alpn_first,
+        cipher_suites,
+        extensions,
+        sig_algs,
+        ja4,
+    })
+}
+
+/// Compute HTTP JA4H fingerprint from method, HTTP version, and header order.
+pub fn compute_ja4h(method: str, version_minor: u8, headers: Vec<HeaderPair>) -> str {
+    let m0: u8 = if method.len() >= 1 { ascii_lower_byte(method.byte(0)) } else { 'x' }
+    let m1: u8 = if method.len() >= 2 { ascii_lower_byte(method.byte(1)) } else { 'x' }
+    let ver = if version_minor >= 2 { "20" } else if version_minor == 1 { "11" } else { "10" }
+
+    let has_cookie: bool = false
+    let has_referer: bool = false
+    let lang: str = "0000"
+    let non_cookie_names: Vec<str> = []
+
+    for i in 0..headers.len() {
+        let name = headers[i].name
+        if eq_ascii_icase(name, "cookie") {
+            has_cookie = true
+        } else {
+            if eq_ascii_icase(name, "referer") { has_referer = true }
+            if eq_ascii_icase(name, "accept-language") && lang == "0000" {
+                lang = extract_lang4(headers[i].value)
+            }
+            non_cookie_names.push(to_ascii_lower(name))
+        }
+    }
+
+    let hcount = std.num.min(non_cookie_names.len(), 99)
+    let hbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..non_cookie_names.len() {
+        if i > 0 { hbuf.push_byte(',') }
+        hbuf.push_str(non_cookie_names[i])
+    }
+    let h_hash = sha256_prefix12(hbuf.view_of())
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40)
+    out.push_byte(m0)
+    out.push_byte(m1)
+    out.push_str(ver)
+    out.push_byte(if has_cookie { 'c' } else { 'n' })
+    out.push_byte(if has_referer { 'r' } else { 'n' })
+    push_two_digits(mut out, hcount)
+    out.push_str(lang)
+    out.push_byte('_')
+    out.push_str(h_hash)
+    out.to_str() ?? "xx11nn000000_000000000000"
+}
+
+/// Classify a client from its optional TLS ClientHello, HTTP method/version, and headers.
+/// Detects spoofed browser User-Agents (e.g., Python/Go scripts claiming Chrome UA without
+/// browser Sec-Fetch-* / Accept-Language / modern TLS signatures).
+pub fn profile_client(
+    method: str,
+    version_minor: u8,
+    headers: Vec<HeaderPair>,
+    tls_hello: Option<TlsClientHello>,
+) -> ClientProfile {
+    let ja4h = compute_ja4h(method, version_minor, headers)
+    let ja4 = match tls_hello {
+        .Some(ch) => ch.ja4.clone()
+        .None => "plain_tcp"
+    }
+    let sni: Option<str> = match tls_hello {
+        .Some(ch) => ch.sni.clone()
+        .None => .None
+    }
+
+    let ua: str = ""
+    let has_sec_fetch: bool = false
+    let has_sec_ch_ua: bool = false
+    let has_accept_lang: bool = false
+    let has_accept_encoding: bool = false
+
+    for i in 0..headers.len() {
+        let name = headers[i].name
+        if eq_ascii_icase(name, "user-agent") {
+            ua = headers[i].value.clone()
+        } else if starts_with_ascii_icase(name, "sec-fetch-") {
+            has_sec_fetch = true
+        } else if starts_with_ascii_icase(name, "sec-ch-ua") {
+            has_sec_ch_ua = true
+        } else if eq_ascii_icase(name, "accept-language") {
+            has_accept_lang = true
+        } else if eq_ascii_icase(name, "accept-encoding") {
+            has_accept_encoding = true
+        }
+    }
+
+    let cls = classify_ua_and_signals(
+        ua,
+        has_sec_fetch,
+        has_sec_ch_ua,
+        has_accept_lang,
+        has_accept_encoding,
+        tls_hello,
+    )
+
+    let (risk_bonus, spoofed): (u32, bool) = match cls {
+        .SpoofedBrowserUa => (35, true)
+        .HeadlessAutomation => (25, false)
+        .UnknownBot => (15, false)
+        .AiAgentCrawler => (10, false)
+        .PythonAgent => (10, false)
+        .NodeAgent => (10, false)
+        .GoClient => (5, false)
+        .CurlCli => (5, false)
+        .VerifiedBrowser => (0, false)
+    }
+
+    ClientProfile {
+        client_class: cls.as_str(),
+        ja4,
+        ja4h,
+        sni,
+        risk_bonus,
+        spoofed_ua: spoofed,
+    }
+}
+
+priv fn classify_ua_and_signals(
+    ua: str,
+    has_sec_fetch: bool,
+    has_sec_ch_ua: bool,
+    has_accept_lang: bool,
+    has_accept_encoding: bool,
+    tls_hello: Option<TlsClientHello>,
+) -> ClientClass {
+    if ua.is_empty() { return .UnknownBot }
+
+    if contains_ascii_icase(ua, "claudebot")
+        || contains_ascii_icase(ua, "gptbot")
+        || contains_ascii_icase(ua, "oai-searchbot")
+        || contains_ascii_icase(ua, "perplexitybot")
+        || contains_ascii_icase(ua, "anthropic")
+        || contains_ascii_icase(ua, "openai")
+        || contains_ascii_icase(ua, "mcp-client")
+    {
+        return .AiAgentCrawler
+    }
+
+    if contains_ascii_icase(ua, "headlesschrome")
+        || contains_ascii_icase(ua, "playwright")
+        || contains_ascii_icase(ua, "puppeteer")
+        || contains_ascii_icase(ua, "selenium")
+        || contains_ascii_icase(ua, "phantomjs")
+    {
+        return .HeadlessAutomation
+    }
+
+    if contains_ascii_icase(ua, "python-requests")
+        || contains_ascii_icase(ua, "python-httpx")
+        || contains_ascii_icase(ua, "aiohttp")
+        || contains_ascii_icase(ua, "urllib")
+    {
+        return .PythonAgent
+    }
+
+    if contains_ascii_icase(ua, "undici")
+        || contains_ascii_icase(ua, "axios")
+        || contains_ascii_icase(ua, "node-fetch")
+        || contains_ascii_icase(ua, "got/")
+    {
+        return .NodeAgent
+    }
+
+    if contains_ascii_icase(ua, "go-http-client") {
+        return .GoClient
+    }
+
+    if contains_ascii_icase(ua, "curl/") || contains_ascii_icase(ua, "wget/") || contains_ascii_icase(ua, "httpie") {
+        return .CurlCli
+    }
+
+    // Claims to be a modern desktop/mobile browser: cross-check HTTP/TLS invariants!
+    let claims_browser = contains_ascii_icase(ua, "mozilla/5.0")
+        && (contains_ascii_icase(ua, "chrome/")
+            || contains_ascii_icase(ua, "firefox/")
+            || contains_ascii_icase(ua, "safari/"))
+    if claims_browser {
+        // Real modern Chromium/Firefox/Safari ALWAYS send Accept-Language + Accept-Encoding,
+        // and Chromium/Firefox on HTTPS send Sec-Fetch-* headers; tiny TLS cipher lists (<4)
+        // or missing browser headers betray spoofed agent scripts.
+        let tls_suspicious = match tls_hello {
+            .Some(ch) => ch.cipher_suites.len() < 4 || ch.extensions.len() < 4
+            .None => false
+        }
+        if !has_accept_lang || !has_accept_encoding || tls_suspicious {
+            return .SpoofedBrowserUa
+        }
+        if contains_ascii_icase(ua, "chrome/") && !has_sec_fetch && !has_sec_ch_ua {
+            return .SpoofedBrowserUa
+        }
+        return .VerifiedBrowser
+    }
+
+    .UnknownBot
+}
+
+priv fn compute_ja4(
+    max_version: u16,
+    has_sni: bool,
+    alpn: str,
+    ciphers: Vec<u16>,
+    exts: Vec<u16>,
+    sig_algs: Vec<u16>,
+) -> str {
+    let ver_str = match max_version {
+        0x0304 => "13"
+        0x0303 => "12"
+        0x0302 => "11"
+        0x0301 => "10"
+        _ => "00"
+    }
+    let sni_char: u8 = if has_sni { 'd' } else { 'i' }
+    let cs_count = std.num.min(ciphers.len(), 99)
+    let ex_count = std.num.min(exts.len(), 99)
+
+    let sorted_cs = ciphers.clone()
+    sorted_cs.sort()
+    let cs_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..sorted_cs.len() {
+        if i > 0 { cs_buf.push_byte(',') }
+        push_hex_u16(mut cs_buf, sorted_cs[i])
+    }
+    let cs_hash = if sorted_cs.is_empty() { "000000000000" } else { sha256_prefix12(cs_buf.view_of()) }
+
+    // JA4_c sorts extensions excluding SNI (0x0000) and ALPN (0x0010), followed by `_` + sig_algs
+    let filtered_ex: Vec<u16> = []
+    for i in 0..exts.len() {
+        let e = exts[i]
+        if e != 0x0000 && e != 0x0010 {
+            filtered_ex.push(e)
+        }
+    }
+    filtered_ex.sort()
+    let ex_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..filtered_ex.len() {
+        if i > 0 { ex_buf.push_byte(',') }
+        push_hex_u16(mut ex_buf, filtered_ex[i])
+    }
+    if !sig_algs.is_empty() {
+        ex_buf.push_byte('_')
+        for i in 0..sig_algs.len() {
+            if i > 0 { ex_buf.push_byte(',') }
+            push_hex_u16(mut ex_buf, sig_algs[i])
+        }
+    }
+    let ex_hash = if ex_buf.is_empty() { "000000000000" } else { sha256_prefix12(ex_buf.view_of()) }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40)
+    out.push_byte('t')
+    out.push_str(ver_str)
+    out.push_byte(sni_char)
+    push_two_digits(mut out, cs_count)
+    push_two_digits(mut out, ex_count)
+    out.push_str(alpn)
+    out.push_byte('_')
+    out.push_str(cs_hash)
+    out.push_byte('_')
+    out.push_str(ex_hash)
+    out.to_str() ?? "t00i000000_000000000000_000000000000"
+}
+
+priv fn sha256_prefix12(data: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(data)
+    hex_lower(digest, 6)
+}
+
+priv fn is_grease(v: u16) -> bool {
+    let hi = (v >> 8).to_u8()
+    let lo = (v & 0x00ff).to_u8()
+    hi == lo && (lo & 0x0f) == 0x0a
+}
+
+priv fn read_be_u16(raw: [u8], pos: u64) -> u16 {
+    (raw[pos].to_u16() << 8) | raw[pos + 1].to_u16()
+}
+
+priv fn ja4_alpn_pair(proto: str) -> str {
+    if proto.len() == 0 { return "00" }
+    let first = proto.byte(0)
+    let last = proto.byte(proto.len() - 1)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2)
+    out.push_byte(first)
+    out.push_byte(last)
+    out.to_str() ?? "00"
+}
+
+priv fn extract_lang4(val: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+    for i in 0..val.len() {
+        if out.len() >= 4 { break }
+        let b = val.byte(i)
+        if b == ',' || b == ';' { break }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            out.push_byte(ascii_lower_byte(b))
+        }
+    }
+    while out.len() < 4 { out.push_byte('0') }
+    out.to_str() ?? "0000"
+}
+
+priv fn push_two_digits(mut out: std.bytes.Bytes, n: u64) {
+    let clamped = std.num.min(n, 99)
+    let zero: u8 = '0'
+    out.push_byte(zero + (clamped / 10).to_u8())
+    out.push_byte(zero + (clamped % 10).to_u8())
+}
+
+priv fn push_hex_u16(mut out: std.bytes.Bytes, v: u16) {
+    let digits: [u8; 16] = b"0123456789abcdef"
+    out.push_byte(digits[((v >> 12) & 0x0f).to_u64()])
+    out.push_byte(digits[((v >> 8) & 0x0f).to_u64()])
+    out.push_byte(digits[((v >> 4) & 0x0f).to_u64()])
+    out.push_byte(digits[(v & 0x0f).to_u64()])
+}

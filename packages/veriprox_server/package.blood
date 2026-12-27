@@ -1,0 +1,21 @@
+/// `veriprox_server`: Blood zero-trust reverse proxy binary (`veriprox.server.main`).
+/// Wires the capability-zero `veriprox_core` pipeline to live HTTP/1.1 + HTTP/2 + TLS 1.3
+/// listeners, `@derive(http.Api)` atomic localhost Admin API, dedicated peer-CIDR-gated
+/// `:2020/metrics` Prometheus/OpenMetrics exporter (`pkg/metrics`), Loki-native structured
+/// JSON logging (`RedactedAuditLog`), active health/cert probing, CF Tunnel, and K8s reconciliation.
+Package {
+    name: "veriprox_server"
+    src: "."
+    entry: "veriprox.server.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "veriprox_core" }
+        Dep { name: "veriprox_tunnel", caps: [.Clock] }
+        Dep { name: "veriprox_k8s", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "metrics", source: .Blood }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "trie", source: .Blood }
+    ]
+}

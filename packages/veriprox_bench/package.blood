@@ -1,0 +1,12 @@
+/// `veriprox_bench`: pure-Blood persistent keep-alive origin server and
+/// multi-worker concurrent load generator for reproducible benchmarks.
+Package {
+    name: "veriprox_bench"
+    src: "."
+    entry: "veriprox.bench.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sketch", source: .Blood }
+    ]
+}

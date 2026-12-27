@@ -1,0 +1,276 @@
+namespace veriprox.bench
+
+/// Pure-Blood benchmark suite:
+/// - `--mode origin --port 9001`: multi-connection persistent keep-alive HTTP/1.1 origin returning `200 OK` `"ok"`
+/// - `--mode loadgen --target 127.0.0.1:8080 --host api.example.com --path /bench --concurrency 32 --duration 5`:
+///   multi-worker keep-alive load generator with exact streaming `sketch.Kll` p50/p95/p99 latency quantiles!
+@derive(cli.Command)
+pub struct BenchArgs {
+    @cli.Command(short: "m", help: "Mode: origin | loadgen", default: "loadgen")
+    pub mode: str
+
+    @cli.Command(help: "Origin listen port (for --mode origin)", default: "9001")
+    pub port: u16
+
+    @cli.Command(help: "Target host:port (for --mode loadgen)", default: "127.0.0.1:8080")
+    pub target: str
+
+    @cli.Command(help: "HTTP Host header", default: "api.example.com")
+    pub host: str
+
+    @cli.Command(help: "Request path", default: "/bench")
+    pub path: str
+
+    @cli.Command(short: "c", help: "Concurrent persistent connections", default: "32")
+    pub concurrency: u64
+
+    @cli.Command(short: "d", help: "Duration in seconds", default: "5")
+    pub duration: u64
+}
+
+@derive(std.Json, Show)
+pub struct BenchSummary {
+    pub requests: u64
+    pub errors: u64
+    pub elapsed_secs: f64
+    pub rps: f64
+    pub p50_us: u64
+    pub p95_us: u64
+    pub p99_us: u64
+}
+
+const ORIGIN_REPLY: [u8; 64] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = cli.parse<BenchArgs>(std.os.args()) catch {
+            u => return cli.report(u)
+        }
+        if args.mode == "origin" {
+            run_origin(args.port) catch {
+                e => {
+                    std.sys.Stdio.eprintln("origin failed: $e")
+                    return 1
+                }
+            }
+            return 0
+        }
+        run_loadgen(args) catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("loadgen io failed: $path")
+                return 1
+            }
+            _ => {
+                std.sys.Stdio.eprintln("loadgen kll sketch failed")
+                return 1
+            }
+        }
+        0
+    }
+}
+
+priv fn run_origin(port: u16) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("bench origin listening on 127.0.0.1:$port")
+
+    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(256)
+    defer std.sync.Channel.close_drain(move conn_ch) { move fd =>
+        std.sys.Net.close_quiet(move fd)
+    }
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..64u64 {
+            let t = fork {
+                while true {
+                    let fd = conn_ch.recv() catch { _ => break }
+                    serve_origin_conn(move fd)
+                }
+            }
+            workers.push_linear(move t)
+        }
+        while true {
+            let conn = std.sys.Net.accept(listener) catch { _ => break }
+            match conn_ch.try_send(move conn) {
+                .Ok(()) => ()
+                .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
+                .Err(.Closed { item }) => {
+                    std.sys.Net.close_quiet(move item)
+                    break
+                }
+            }
+        }
+        std.sync.Channel.close(conn_ch)
+        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn serve_origin_conn(move fd: std.os.Fd) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move fd)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    while true {
+        let n = std.sys.Net.recv(fd, mut rx) catch { _ => return }
+        if n == 0 { return }
+        // Count complete requests (`\r\n\r\n`) received in buffer and reply to each
+        let handled = count_head_ends(rx.view_of())
+        if handled > 0 {
+            for _ in 0..handled {
+                std.sys.Net.send(fd, ORIGIN_REPLY) catch { _ => return }
+            }
+            rx.clear()
+        }
+    }
+}
+
+priv fn run_loadgen(args: BenchArgs) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, sketch.Error } {
+    let addr = parse_v4_addr(args.target) ?? fail std.sys.IoError { path: args.target.clone(), kind: .Invalid }
+    let req_bytes = std.bytes.of_str("GET ${args.path} HTTP/1.1\r\nHost: ${args.host}\r\nConnection: keep-alive\r\n\r\n")
+    let dur_ns = args.duration * 1_000_000_000
+    let start_ns = std.perf.now_ns()
+    let deadline_ns = start_ns + dur_ns
+
+    let total_ok = std.sync.Atomic.new<u64>(0)
+    let total_err = std.sync.Atomic.new<u64>(0)
+    let merged_kll = std.sync.Shared.new_mutex<sketch.Kll>(sketch.Kll.new(200u16, 42u64)?)
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for wi in 0..args.concurrency {
+            let t = fork {
+                let kll_shared = merged_kll.share()
+                defer std.sync.Shared.release_mutex(move kll_shared)
+                worker_loop(addr, req_bytes, deadline_ns, wi + 100, total_ok, total_err, kll_shared)
+            }
+            workers.push_linear(move t)
+        }
+        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+
+    let elapsed_ns = std.perf.now_ns() - start_ns
+    let elapsed_secs = elapsed_ns.to_f64() / 1_000_000_000.0
+    let ok = total_ok.load(.Relaxed)
+    let errs = total_err.load(.Relaxed)
+    let rps = if elapsed_secs > 0.0 { ok.to_f64() / elapsed_secs } else { 0.0 }
+
+    let (p50, p95, p99) = std.sync.Shared.with_mutex(merged_kll) { mut k =>
+        let v = k.sorted_view()
+        let q50 = (try v.quantile(0.50)).ok() ?? 0.0
+        let q95 = (try v.quantile(0.95)).ok() ?? 0.0
+        let q99 = (try v.quantile(0.99)).ok() ?? 0.0
+        (q50.to_u64(), q95.to_u64(), q99.to_u64())
+    }
+    std.sync.Shared.release_mutex(move merged_kll)
+
+    let summary = BenchSummary {
+        requests: ok,
+        errors: errs,
+        elapsed_secs,
+        rps,
+        p50_us: p50,
+        p95_us: p95,
+        p99_us: p99,
+    }
+    std.sys.Stdio.write_out("${std.json.encode(summary)}\n")?
+}
+
+priv fn worker_loop(
+    addr: std.sys.SocketAddr,
+    req: Vec<u8>,
+    deadline_ns: u64,
+    seed: u64,
+    ok_cnt: std.sync.Atomic<u64>,
+    err_cnt: std.sync.Atomic<u64>,
+    merged_kll: std.sync.Shared<std.sync.Mutex<sketch.Kll>>,
+) needs { std.sys.Net } {
+    let local_kll = sketch.Kll.new(200u16, seed) catch { _ => return }
+    let local_ok: u64 = 0
+    let local_err: u64 = 0
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+
+    let fd_opt: Option<std.os.Fd> = .None
+    defer {
+        if move fd_opt is .Some(sock) { std.sys.Net.close_quiet(move sock) }
+    }
+
+    while std.perf.now_ns() < deadline_ns {
+        if fd_opt.is_none() {
+            match try std.sys.Net.connect(addr, .None) {
+                .Ok(s) => {
+                    let prev = std.mem.replace(mut fd_opt, .Some(move s))
+                    if move prev is .Some(old) { std.sys.Net.close_quiet(move old) }
+                }
+                .Err(_) => {
+                    local_err += 1
+                    continue
+                }
+            }
+        }
+
+        let t0 = std.perf.now_ns()
+        let sock = match std.mem.replace(mut fd_opt, .None) {
+            .Some(s) => s
+            .None => continue
+        }
+
+        let sent = try std.sys.Net.send(sock, req.view_of())
+        if sent.is_err() {
+            std.sys.Net.close_quiet(move sock)
+            local_err += 1
+            continue
+        }
+
+        rx.clear()
+        let got_ok: bool = false
+        while true {
+            let n = std.sys.Net.recv(sock, mut rx) catch { _ => 0 }
+            if n == 0 { break }
+            if count_head_ends(rx.view_of()) > 0 {
+                got_ok = rx.len() >= 12 && rx.view_of()[9] == '2'
+                break
+            }
+        }
+
+        if got_ok {
+            let lat_us = (std.perf.now_ns() - t0) / 1000
+            let _ = try local_kll.add(lat_us.to_f64())
+            local_ok += 1
+            let prev2 = std.mem.replace(mut fd_opt, .Some(move sock))
+            if move prev2 is .Some(old2) { std.sys.Net.close_quiet(move old2) }
+        } else {
+            std.sys.Net.close_quiet(move sock)
+            local_err += 1
+        }
+    }
+
+    let _ = ok_cnt.fetch_add(local_ok, .Relaxed)
+    let _ = err_cnt.fetch_add(local_err, .Relaxed)
+    std.sync.Shared.with_mutex(merged_kll) { mut mk =>
+        let _ = try mk.merge(local_kll)
+    }
+}
+
+priv fn count_head_ends(raw: [u8]) -> u64 {
+    if raw.len() < 4 { return 0 }
+    let cnt: u64 = 0
+    let limit = raw.len() - 3
+    for i in 0..limit {
+        if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' {
+            cnt += 1
+        }
+    }
+    cnt
+}
+
+priv fn parse_v4_addr(s: str) -> Option<std.sys.SocketAddr> {
+    let cp: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == ':' { cp = .Some(i) }
+    }
+    let idx = cp ?? return .None
+    let v4 = (try std.sys.Ipv4Addr.parse(s[0..idx])).ok() ?? return .None
+    let p = (try std.num.parse_u64(s[idx + 1..])).ok() ?? return .None
+    if p > 65535 { return .None }
+    .Some(std.sys.SocketAddr.v4(v4, p.to_u16()))
+}

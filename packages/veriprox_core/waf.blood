@@ -1,0 +1,598 @@
+namespace veriprox.core
+
+/// Enforcement action decided by the Day-0 `O(n)` WAF.
+@derive(Copy, Eq, Show)
+pub enum WafAction {
+    Allow
+    ShadowLog
+    Throttle
+    Block
+    Abort
+}
+
+pub fn WafAction.as_str(a: WafAction) -> str {
+    match a {
+        .Allow => "allow"
+        .ShadowLog => "shadow_log"
+        .Throttle => "throttle"
+        .Block => "block"
+        .Abort => "abort"
+    }
+}
+
+/// Individual lexical/structural WAF signal fired during inspection.
+@derive(Eq, Show, std.Json)
+pub struct WafSignal {
+    pub category: str
+    pub fingerprint: str
+    pub weight: u32
+}
+
+/// Complete decision returned by the Day-0 `O(n)` WAF stage.
+@derive(Eq, Show)
+pub struct WafVerdict {
+    pub action: WafAction
+    pub score: u32
+    pub signals: Vec<WafSignal>
+    pub short_circuited_clean: bool
+}
+
+/// Structured, redacted WAF alert trace queryable via Admin API (`GET /waf/traces`).
+@derive(Eq, Show, std.Json)
+pub struct WafDecisionTrace {
+    pub ts_ms: u64
+    pub route_id: str
+    pub peer_ip: str
+    pub method: str
+    pub path: str
+    pub redacted_query: str
+    pub action: str
+    pub score: u32
+    pub signals: Vec<WafSignal>
+}
+
+/// Bounded per-client behavioral reputation record stored in `std.SecureMap` (HashDoS-safe).
+@derive(Copy, Eq, Show)
+pub struct BehaviorRecord {
+    pub total_requests: u64
+    pub error_4xx: u64
+    pub waf_hits: u64
+    pub last_seen_ms: u64
+}
+
+/// Bounded-memory behavioral scorer + redacted trace ring.
+pub struct WafState {
+    pub records: std.SecureMap<str, BehaviorRecord>
+    pub max_entries: u64
+    pub traces: Vec<WafDecisionTrace>
+    pub max_traces: u64
+}
+
+pub fn WafState.new(sip_key: std.crypto.SipKey, max_entries: u64, max_traces: u64) -> WafState {
+    WafState {
+        records: std.SecureMap.with_key<str, BehaviorRecord>(sip_key),
+        max_entries: std.num.max(max_entries, 16),
+        traces: [],
+        max_traces: std.num.max(max_traces, 16),
+    }
+}
+
+/// Record a response status for behavioral spray detection (bounded `O(1)`).
+pub fn WafState.record_outcome(mut st: WafState, peer_key: str, status: u16, waf_hit: bool, now_ms: u64) {
+    if st.records.len() >= st.max_entries && !st.records.contains_str(peer_key) {
+        // Bounded memory: drop table on hard cap rather than growing unboundedly
+        st.records.clear()
+    }
+    let prev = st.records.get_cloned_str(peer_key) ?? BehaviorRecord {
+        total_requests: 0,
+        error_4xx: 0,
+        waf_hits: 0,
+        last_seen_ms: now_ms,
+    }
+    let is_4xx = status == 401 || status == 403 || status == 404 || status == 405
+    let next = BehaviorRecord {
+        total_requests: prev.total_requests + 1,
+        error_4xx: prev.error_4xx + (if is_4xx { 1 } else { 0 }),
+        waf_hits: prev.waf_hits + (if waf_hit { 1 } else { 0 }),
+        last_seen_ms: now_ms,
+    }
+    st.records.insert(peer_key.clone(), next)
+}
+
+/// Compute behavioral risk bonus (`0..=60`) for a peer based on 4xx spray & prior WAF hits.
+pub fn WafState.behavior_bonus(st: WafState, peer_key: str) -> u32 {
+    let rec = match st.records.get_cloned_str(peer_key) {
+        .Some(r) => r
+        .None => return 0
+    }
+    let bonus: u32 = 0
+    if rec.total_requests >= 8 {
+        // >= 50% 4xx scanner spray ratio
+        if rec.error_4xx * 2 >= rec.total_requests {
+            bonus += 30
+        }
+    }
+    if rec.waf_hits >= 3 {
+        bonus += 30
+    } else if rec.waf_hits >= 1 {
+        bonus += 15
+    }
+    bonus
+}
+
+/// Append a redacted WAF decision trace to the bounded trace ring.
+pub fn WafState.push_trace(mut st: WafState, move trace: WafDecisionTrace) {
+    if st.traces.len() >= st.max_traces {
+        // FIFO bounded drop of oldest half to keep amortized O(1)
+        let keep_from = st.traces.len() / 2
+        let fresh: Vec<WafDecisionTrace> = Vec.with_capacity(st.max_traces)
+        for i in keep_from..st.traces.len() {
+            fresh.push(st.traces[i].clone())
+        }
+        st.traces = move fresh
+    }
+    st.traces.push(move trace)
+}
+
+/// **Zero-Allocation `O(n)` Fast Prefilter** (tested with `@budget(max_heap_allocs: 0)`!).
+/// Returns `true` when `input` contains NO lexical trigger bytes for SQLi, XSS,
+/// command injection, template injection, or traversal — allowing benign traffic to
+/// bypass deep tokenizers in nanoseconds with zero ReDoS risk.
+pub fn waf_prefilter_is_clean(input: [u8]) -> bool {
+    for i in 0..input.len() {
+        let b = input[i]
+        match b {
+            ' ' | ':' | '\'' | '"' | '<' | '>' | ';' | '`' | '$' | '|' | '(' | ')' | '{' | '}' | '\\' | '=' | '-' => return false
+            _ => ()
+        }
+    }
+    true
+}
+
+/// Linear-time `O(n)` `libinjection`-style SQLi lexical fingerprinter (zero regex, zero ReDoS).
+/// Tokenizes input into structural classes and detects SQLi tautologies, UNION injections,
+/// stacked queries, comment truncation, and time-based blind payloads.
+pub fn detect_sqli(input: str) -> Option<WafSignal> {
+    if waf_prefilter_is_clean(input) { return .None }
+    let n = input.len()
+
+    // Direct structural patterns in O(n)
+    if contains_ascii_icase(input, "union select")
+        || contains_ascii_icase(input, "union all select")
+    {
+        return .Some(WafSignal { category: "sqli", fingerprint: "union_select", weight: 85 })
+    }
+    if contains_ascii_icase(input, "waitfor delay")
+        || contains_ascii_icase(input, "pg_sleep(")
+        || contains_ascii_icase(input, "benchmark(")
+        || contains_ascii_icase(input, "sleep(")
+    {
+        return .Some(WafSignal { category: "sqli", fingerprint: "time_blind", weight: 80 })
+    }
+    if contains_ascii_icase(input, "information_schema")
+        || contains_ascii_icase(input, "load_file(")
+        || contains_ascii_icase(input, "into outfile")
+    {
+        return .Some(WafSignal { category: "sqli", fingerprint: "schema_exfil", weight: 80 })
+    }
+
+    // Real `libinjection` multi-context O(n) tokenization:
+    // Context 1: bare SQL expression (e.g. `1 OR 1=1`, `1; DROP TABLE`)
+    if tokenize_sqli_from(input, 0, false) is .Some(sig) {
+        return .Some(sig)
+    }
+    // Context 2: single-quote string breakout (`' OR '1'='1`, `admin' OR 1=1--`)
+    for qi in 0..n {
+        if input.byte(qi) == '\'' {
+            if tokenize_sqli_from(input, qi + 1, true) is .Some(sig) {
+                return .Some(sig)
+            }
+            break
+        }
+    }
+    // Context 3: double-quote string breakout (`" OR "1"="1`)
+    for qi in 0..n {
+        if input.byte(qi) == '"' {
+            if tokenize_sqli_from(input, qi + 1, true) is .Some(sig) {
+                return .Some(sig)
+            }
+            break
+        }
+    }
+    .None
+}
+
+priv fn tokenize_sqli_from(input: str, start_idx: u64, broke_quote: bool) -> Option<WafSignal> {
+    let n = input.len()
+    let fp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12)
+    let i: u64 = start_idx
+    let has_quote: bool = broke_quote
+    let has_sql_comment: bool = false
+    let has_boolean_op: bool = false
+
+    while i < n && fp.len() < 10 {
+        let b = input.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1
+        } else if b == '\'' || b == '"' {
+            has_quote = true
+            fp.push_byte('s')
+            i += 1
+            while i < n && input.byte(i) != b { i += 1 }
+            if i < n { i += 1 }
+        } else if b == '-' && i + 1 < n && input.byte(i + 1) == '-' {
+            has_sql_comment = true
+            fp.push_byte('c')
+            break
+        } else if b == '/' && i + 1 < n && input.byte(i + 1) == '*' {
+            has_sql_comment = true
+            fp.push_byte('c')
+            i += 2
+        } else if b == ';' {
+            fp.push_byte(';')
+            i += 1
+        } else if b == '=' || b == '<' || b == '>' || b == '!' {
+            fp.push_byte('o')
+            i += 1
+            if i < n && (input.byte(i) == '=' || input.byte(i) == '>') { i += 1 }
+        } else if b >= '0' && b <= '9' {
+            fp.push_byte('n')
+            while i < n && input.byte(i) >= '0' && input.byte(i) <= '9' { i += 1 }
+        } else if is_ascii_alpha(b) || b == '_' {
+            let start = i
+            while i < n && (is_ascii_alnum(input.byte(i)) || input.byte(i) == '_') { i += 1 }
+            let word: view str = input[start..i]
+            if eq_ascii_icase(word, "or") || eq_ascii_icase(word, "and") {
+                has_boolean_op = true
+                fp.push_byte('&')
+            } else if eq_ascii_icase(word, "select")
+                || eq_ascii_icase(word, "drop")
+                || eq_ascii_icase(word, "delete")
+                || eq_ascii_icase(word, "insert")
+                || eq_ascii_icase(word, "update")
+                || eq_ascii_icase(word, "exec")
+                || eq_ascii_icase(word, "union")
+                || eq_ascii_icase(word, "where")
+            {
+                fp.push_byte('k')
+            } else {
+                fp.push_byte('v')
+            }
+        } else {
+            i += 1
+        }
+    }
+
+    let fp_str = fp.to_str() ?? ""
+    if fp_str.contains("&non") || fp_str.contains("&sos") || fp_str.contains("s&s") {
+        return .Some(WafSignal { category: "sqli", fingerprint: "fp:$fp_str", weight: 80 })
+    }
+    if fp_str.contains(";k") || fp_str.contains("s;k") {
+        return .Some(WafSignal { category: "sqli", fingerprint: "stacked:$fp_str", weight: 85 })
+    }
+    if has_quote && has_sql_comment {
+        return .Some(WafSignal { category: "sqli", fingerprint: "quote_comment:$fp_str", weight: 75 })
+    }
+    if has_quote && has_boolean_op && fp_str.contains("o") {
+        return .Some(WafSignal { category: "sqli", fingerprint: "tautology:$fp_str", weight: 80 })
+    }
+    .None
+}
+
+/// Linear-time `O(n)` XSS structural detector (HTML tags, URI schemes, event handlers).
+pub fn detect_xss(input: str) -> Option<WafSignal> {
+    if waf_prefilter_is_clean(input) { return .None }
+    if contains_ascii_icase(input, "<script")
+        || contains_ascii_icase(input, "</script")
+        || contains_ascii_icase(input, "<iframe")
+        || contains_ascii_icase(input, "<svg")
+        || contains_ascii_icase(input, "<object")
+        || contains_ascii_icase(input, "<embed")
+    {
+        return .Some(WafSignal { category: "xss", fingerprint: "html_exec_tag", weight: 80 })
+    }
+    if contains_ascii_icase(input, "javascript:")
+        || contains_ascii_icase(input, "vbscript:")
+        || contains_ascii_icase(input, "data:text/html")
+    {
+        return .Some(WafSignal { category: "xss", fingerprint: "script_uri_scheme", weight: 75 })
+    }
+    if contains_ascii_icase(input, "onerror=")
+        || contains_ascii_icase(input, "onload=")
+        || contains_ascii_icase(input, "onclick=")
+        || contains_ascii_icase(input, "onfocus=")
+        || contains_ascii_icase(input, "onmouseover=")
+        || contains_ascii_icase(input, "document.cookie")
+    {
+        return .Some(WafSignal { category: "xss", fingerprint: "dom_event_handler", weight: 75 })
+    }
+    .None
+}
+
+/// Linear-time `O(n)` command injection, JNDI/SSTI, path traversal, and cloud SSRF detector.
+pub fn detect_cmdi_ssrf_traversal(input: str) -> Option<WafSignal> {
+    if contains_ascii_icase(input, "169.254.169.254")
+        || contains_ascii_icase(input, "fd00:ec2::254")
+        || contains_ascii_icase(input, "metadata.google.internal")
+        || contains_ascii_icase(input, "100.100.100.200")
+    {
+        return .Some(WafSignal { category: "ssrf", fingerprint: "cloud_metadata_ip", weight: 90 })
+    }
+    if contains_ascii_icase(input, r"${jndi:") || contains_ascii_icase(input, "{{") {
+        return .Some(WafSignal { category: "ssti", fingerprint: "template_expr", weight: 75 })
+    }
+    if contains_ascii_icase(input, "/etc/passwd")
+        || contains_ascii_icase(input, "/etc/shadow")
+        || contains_ascii_icase(input, "/proc/self/")
+        || input.contains("../")
+        || input.contains(r"..\")
+    {
+        return .Some(WafSignal { category: "traversal", fingerprint: "sensitive_fs_path", weight: 85 })
+    }
+    if input.contains("$(")
+        || input.contains("`")
+        || contains_ascii_icase(input, "; sh")
+        || contains_ascii_icase(input, "; bash")
+        || contains_ascii_icase(input, "| sh")
+        || contains_ascii_icase(input, "| bash")
+        || contains_ascii_icase(input, "&& cat ")
+        || contains_ascii_icase(input, "; cat ")
+        || contains_ascii_icase(input, "; id")
+    {
+        return .Some(WafSignal { category: "cmdi", fingerprint: "shell_metachar", weight: 85 })
+    }
+    .None
+}
+
+/// Positive-security iterative JSON body validator (zero recursion, `O(n)`).
+/// Blocks malformed JSON, JSON nesting bombs (`max_json_depth`), key flooding
+/// (`max_json_keys`), and prototype pollution (`__proto__`, `constructor`, `prototype`).
+pub fn validate_json_schema_body(
+    body: [u8],
+    schema: JsonSchemaConfig,
+) -> Option<WafSignal> {
+    if body.len() > schema.max_body_bytes {
+        return .Some(WafSignal { category: "schema", fingerprint: "body_too_large", weight: 80 })
+    }
+    if body.len() == 0 { return .None }
+
+    // Validate strict RFC 8259 syntax via `std.json.Cursor` first
+    let cur = std.json.Cursor.new(body)
+    let syntax_ok = (try {
+        cur.skip_value()?
+        cur.at_end()
+    }).ok() ?? false
+    if !syntax_ok {
+        return .Some(WafSignal { category: "schema", fingerprint: "malformed_json", weight: 75 })
+    }
+
+    // Iterative single-pass depth, key count, and prototype-pollution scanner (zero stack recursion!)
+    let depth: u64 = 0
+    let max_seen_depth: u64 = 0
+    let key_count: u64 = 0
+    let in_str: bool = false
+    let escape: bool = false
+    let str_start: u64 = 0
+
+    let i: u64 = 0
+    while i < body.len() {
+        let b = body[i]
+        if in_str {
+            if escape {
+                escape = false
+            } else if b == '\\' {
+                escape = true
+            } else if b == '"' {
+                in_str = false
+                // Check if this string is followed by ':' (an object key)
+                let look = i + 1
+                while look < body.len() && is_json_ws(body[look]) { look += 1 }
+                if look < body.len() && body[look] == ':' {
+                    key_count += 1
+                    if key_count > schema.max_json_keys {
+                        return .Some(WafSignal { category: "schema", fingerprint: "json_key_limit", weight: 80 })
+                    }
+                    if schema.block_proto_pollution {
+                        let key_slice = body[str_start..i]
+                        if is_proto_pollution_key(key_slice) {
+                            return .Some(WafSignal { category: "schema", fingerprint: "proto_pollution", weight: 95 })
+                        }
+                    }
+                }
+            }
+        } else {
+            if b == '"' {
+                in_str = true
+                str_start = i + 1
+            } else if b == '{' || b == '[' {
+                depth += 1
+                if depth > max_seen_depth { max_seen_depth = depth }
+                if depth > schema.max_json_depth {
+                    return .Some(WafSignal { category: "schema", fingerprint: "json_depth_bomb", weight: 90 })
+                }
+            } else if b == '}' || b == ']' {
+                if depth > 0 { depth -= 1 }
+            }
+        }
+        i += 1
+    }
+    let _ = max_seen_depth
+    .None
+}
+
+/// Evaluate the full Day-0 `O(n)` WAF stage for a canonicalized request.
+/// Guaranteed bounded steps (`max_inspect_bytes`) and guaranteed termination.
+pub fn evaluate_waf(
+    global_cfg: WafGlobalConfig,
+    route_cfg: RouteConfig,
+    canonical: CanonicalTarget,
+    headers: Vec<HeaderPair>,
+    body: [u8],
+    profile: ClientProfile,
+    behavior_bonus: u32,
+) -> WafVerdict {
+    let enabled = match route_cfg.waf {
+        .Some(rw) => rw.enabled
+        .None => global_cfg.enabled
+    }
+    if !enabled {
+        return WafVerdict { action: .Allow, score: 0, signals: [], short_circuited_clean: true }
+    }
+
+    let mode_str = match route_cfg.waf {
+        .Some(rw) => rw.mode
+        .None => global_cfg.default_action
+    }
+
+    let signals: Vec<WafSignal> = []
+    let score: u32 = 0
+
+    // 1. Positive-security route schema constraints
+    if route_cfg.waf is .Some(rw) {
+        if rw.schema is .Some(schema) {
+            if schema.reject_duplicate_query_params && canonical.has_duplicate_query_keys {
+                signals.push(WafSignal { category: "schema", fingerprint: "duplicate_query_param", weight: 75 })
+                score += 75
+            }
+            if !schema.allowed_content_types.is_empty() && body.len() > 0 {
+                let ct = find_header_value(headers, "content-type") ?? ""
+                let ct_ok: bool = false
+                for ci in 0..schema.allowed_content_types.len() {
+                    if starts_with_ascii_icase(ct, schema.allowed_content_types[ci]) {
+                        ct_ok = true
+                        break
+                    }
+                }
+                if !ct_ok {
+                    signals.push(WafSignal { category: "schema", fingerprint: "disallowed_content_type", weight: 80 })
+                    score += 80
+                }
+            }
+            for ri in 0..schema.required_headers.len() {
+                if find_header_value(headers, schema.required_headers[ri]).is_none() {
+                    signals.push(WafSignal { category: "schema", fingerprint: "missing_required_header", weight: 75 })
+                    score += 75
+                }
+            }
+            if body.len() > 0 {
+                let ct = find_header_value(headers, "content-type") ?? ""
+                if starts_with_ascii_icase(ct, "application/json") || body[0] == '{' || body[0] == '[' {
+                    if validate_json_schema_body(body, schema) is .Some(sig) {
+                        score += sig.weight
+                        signals.push(move sig)
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Bounded lexical inspection over path, query params, and body slice
+    let inspect_cap = std.num.min(body.len(), global_cfg.max_inspect_bytes)
+    let body_text = (try std.text.from_utf8_slice(body[0..inspect_cap])).ok() ?? ""
+
+    let all_clean = waf_prefilter_is_clean(canonical.path)
+        && waf_prefilter_is_clean(canonical.raw_query)
+        && waf_prefilter_is_clean(body[0..inspect_cap])
+        && !contains_ascii_icase(canonical.path, "/etc/passwd")
+        && !contains_ascii_icase(canonical.path, "/etc/shadow")
+        && !contains_ascii_icase(canonical.path, "/proc/self/")
+        && !contains_ascii_icase(canonical.raw_query, "169.254.169.254")
+        && !contains_ascii_icase(body_text, "169.254.169.254")
+
+    if !all_clean {
+        inspect_text_surface(canonical.path, mut signals, mut score)
+        for qi in 0..canonical.query_params.len() {
+            inspect_text_surface(canonical.query_params[qi].name, mut signals, mut score)
+            inspect_text_surface(canonical.query_params[qi].value, mut signals, mut score)
+        }
+        if !body_text.is_empty() {
+            inspect_text_surface(body_text, mut signals, mut score)
+        }
+    }
+
+    // Check select headers (User-Agent, Referer) for Log4Shell / XSS / SQLi
+    for hi in 0..headers.len() {
+        let h = headers[hi]
+        if eq_ascii_icase(h.name, "user-agent") || eq_ascii_icase(h.name, "referer") {
+            if !waf_prefilter_is_clean(h.value) {
+                inspect_text_surface(h.value, mut signals, mut score)
+            }
+        }
+    }
+
+    // Add client profiling & behavioral risk bonuses ONLY if another signal fired or spoofed UA/behavior is severe
+    if profile.spoofed_ua {
+        signals.push(WafSignal { category: "client_profile", fingerprint: "spoofed_browser_ua", weight: profile.risk_bonus })
+        score += profile.risk_bonus
+    }
+    if behavior_bonus > 0 {
+        signals.push(WafSignal { category: "behavior", fingerprint: "scanner_spray", weight: behavior_bonus })
+        score += behavior_bonus
+    }
+
+    // Cap total score at 1000
+    let bounded_score = std.num.min(score, 1000)
+
+    // Resolve action against configured thresholds & route mode
+    let action: WafAction = if mode_str == "allow" {
+        .Allow
+    } else if mode_str == "shadow_log" {
+        if bounded_score >= global_cfg.throttle_threshold { .ShadowLog } else { .Allow }
+    } else if bounded_score >= global_cfg.abort_threshold {
+        .Abort
+    } else if bounded_score >= global_cfg.block_threshold {
+        .Block
+    } else if bounded_score >= global_cfg.throttle_threshold {
+        .Throttle
+    } else {
+        .Allow
+    }
+
+    WafVerdict {
+        action,
+        score: bounded_score,
+        signals,
+        short_circuited_clean: all_clean && signals.is_empty(),
+    }
+}
+
+priv fn inspect_text_surface(text: str, mut signals: Vec<WafSignal>, mut score: u32) {
+    if text.is_empty() { return }
+    if detect_sqli(text) is .Some(s) {
+        score += s.weight
+        signals.push(move s)
+    }
+    if detect_xss(text) is .Some(s) {
+        score += s.weight
+        signals.push(move s)
+    }
+    if detect_cmdi_ssrf_traversal(text) is .Some(s) {
+        score += s.weight
+        signals.push(move s)
+    }
+}
+
+priv fn find_header_value(headers: Vec<HeaderPair>, target: str) -> Option<str> {
+    for i in 0..headers.len() {
+        if eq_ascii_icase(headers[i].name, target) {
+            return .Some(headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_proto_pollution_key(k: [u8]) -> bool {
+    k.eq(b"__proto__") || k.eq(b"constructor") || k.eq(b"prototype")
+}

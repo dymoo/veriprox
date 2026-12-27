@@ -1,0 +1,228 @@
+namespace veriprox.tunnel
+
+pub const PROTOCOL_VERSION: u8 = 1
+pub const FRAME_MAGIC: [u8; 4] = b"VPTR"
+pub const MAX_FRAME_PAYLOAD: u64 = 1_048_576
+
+/// Wire frame kinds for the native Cloudflare Tunnel `tunnelrpc` control & data plane.
+@derive(Copy, Eq, Hash, Show)
+pub enum TunnelFrameKind {
+    RegisterConnection
+    RegisterAck
+    Heartbeat
+    HeartbeatAck
+    HttpStreamRequest
+    HttpStreamResponse
+    UnregisterConnection
+    GracefulShutdown
+}
+
+pub fn TunnelFrameKind.to_u8(k: TunnelFrameKind) -> u8 {
+    match k {
+        .RegisterConnection => 1
+        .RegisterAck => 2
+        .Heartbeat => 3
+        .HeartbeatAck => 4
+        .HttpStreamRequest => 5
+        .HttpStreamResponse => 6
+        .UnregisterConnection => 7
+        .GracefulShutdown => 8
+    }
+}
+
+pub fn TunnelFrameKind.from_u8(b: u8) -> Option<TunnelFrameKind> {
+    match b {
+        1 => .Some(.RegisterConnection)
+        2 => .Some(.RegisterAck)
+        3 => .Some(.Heartbeat)
+        4 => .Some(.HeartbeatAck)
+        5 => .Some(.HttpStreamRequest)
+        6 => .Some(.HttpStreamResponse)
+        7 => .Some(.UnregisterConnection)
+        8 => .Some(.GracefulShutdown)
+        _ => .None
+    }
+}
+
+/// Wire frame exchanged between `veriprox` and the Cloudflare edge (or `MockEdge`).
+@derive(Eq, Show)
+pub struct TunnelFrame {
+    pub kind: TunnelFrameKind
+    pub conn_index: u16
+    pub stream_id: u64
+    pub payload: Vec<u8>
+}
+
+/// Errors raised by tunnel framing, registration, or transport layers.
+@derive(Copy, Eq, Show)
+pub enum TunnelError {
+    BadMagic
+    UnsupportedVersion
+    UnknownFrameKind
+    TruncatedFrame
+    PayloadTooLarge
+    AuthRejected
+    EdgeUnavailable
+    SessionNotFound
+    PoolDegraded
+}
+
+/// Encode a `TunnelFrame` into deterministic big-endian wire bytes (zero `unsafe`).
+/// Layout: `magic(4) | ver(1) | kind(1) | conn_index(2) | stream_id(8) | len(4) | payload(len)`.
+pub fn encode_frame(frame: TunnelFrame) -> Vec<u8> fails { TunnelError } {
+    if frame.payload.len() > MAX_FRAME_PAYLOAD { fail .PayloadTooLarge }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20 + frame.payload.len())
+    out.push_bytes(FRAME_MAGIC)
+    out.push_byte(PROTOCOL_VERSION)
+    out.push_byte(frame.kind.to_u8())
+    out.push_u16_be(frame.conn_index)
+    out.push_u64_be(frame.stream_id)
+    out.push_u32_be(frame.payload.len().to_u32())
+    out.push_bytes(frame.payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode a `TunnelFrame` from big-endian wire bytes, rejecting truncation or bad magic.
+pub fn decode_frame(raw: [u8]) -> TunnelFrame fails { TunnelError } {
+    if raw.len() < 20 { fail .TruncatedFrame }
+    if raw[0] != 'V' || raw[1] != 'P' || raw[2] != 'T' || raw[3] != 'R' {
+        fail .BadMagic
+    }
+    if raw[4] != PROTOCOL_VERSION { fail .UnsupportedVersion }
+    let kind = TunnelFrameKind.from_u8(raw[5]) ?? fail .UnknownFrameKind
+    let conn_index: u16 = (raw[6].to_u16() << 8) | raw[7].to_u16()
+    let stream_id = read_be_u64(raw, 8)
+    let plen = read_be_u32(raw, 16).to_u64()
+    if plen > MAX_FRAME_PAYLOAD { fail .PayloadTooLarge }
+    if 20 + plen > raw.len() { fail .TruncatedFrame }
+    let payload: Vec<u8> = raw[20..20 + plen].to_vec()
+    TunnelFrame { kind, conn_index, stream_id, payload }
+}
+
+/// Registration payload carried inside `RegisterConnection` (`tunnelrpc` metadata).
+@derive(std.Json, Eq, Show)
+pub struct RegisterConnectionPayload {
+    pub tunnel_id: str
+    pub account_tag: str
+    pub conn_index: u16
+    pub transport: str
+    pub private_hostnames: Vec<str>
+    pub auth_digest_hex: str
+}
+
+/// Registration acknowledgement from the edge.
+@derive(std.Json, Eq, Show)
+pub struct RegisterAckPayload {
+    pub accepted: bool
+    pub edge_location: str
+    pub session_token: str
+    pub reason: str = ""
+}
+
+/// Proxied HTTP request carried inside `HttpStreamRequest`.
+@derive(std.Json, Eq, Show)
+pub struct TunnelHttpRequest {
+    pub method: str
+    pub host: str
+    pub target: str
+    pub headers: Vec<veriprox.core.HeaderPair>
+    pub body_text: str = ""
+    pub cf_connecting_ip: str = "198.51.100.10"
+}
+
+/// Proxied HTTP response carried inside `HttpStreamResponse`.
+@derive(std.Json, Eq, Show)
+pub struct TunnelHttpResponse {
+    pub status: u16
+    pub headers: Vec<veriprox.core.HeaderPair>
+    pub body_text: str = ""
+}
+
+/// State of a single HA tunnel connector slot.
+@derive(Copy, Eq, Hash, Show)
+pub enum ConnSlotState {
+    Disconnected
+    Registering
+    Active
+    Draining
+}
+
+/// One HA connection slot in a Cloudflare Tunnel connector pool (typically 4 HA connections).
+@derive(Eq, Show)
+pub struct HaConnSlot {
+    pub conn_index: u16
+    pub state: ConnSlotState
+    pub session_id: Option<u64>
+    pub edge_location: str
+    pub last_heartbeat_ms: u64
+    pub consecutive_failures: u64
+}
+
+/// HA multi-connection state machine for a single configured tunnel.
+pub struct TunnelHaPool {
+    pub config: veriprox.core.TunnelConfig
+    pub slots: Vec<HaConnSlot>
+    pub active_streams: u64
+    pub total_heartbeats: u64
+}
+
+pub fn TunnelHaPool.new(cfg: veriprox.core.TunnelConfig) -> TunnelHaPool {
+    let count = std.num.clamp(cfg.ha_connections, 1, 16)
+    let slots: Vec<HaConnSlot> = []
+    for i in 0..count {
+        slots.push(HaConnSlot {
+            conn_index: i.to_u16(),
+            state: .Disconnected,
+            session_id: .None,
+            edge_location: "",
+            last_heartbeat_ms: 0,
+            consecutive_failures: 0,
+        })
+    }
+    TunnelHaPool {
+        config: cfg.clone(),
+        slots,
+        active_streams: 0,
+        total_heartbeats: 0,
+    }
+}
+
+pub fn TunnelHaPool.active_count(pool: TunnelHaPool) -> u64 {
+    let n: u64 = 0
+    for i in 0..pool.slots.len() {
+        if pool.slots[i].state is .Active { n += 1 }
+    }
+    n
+}
+
+pub fn TunnelHaPool.is_healthy(pool: TunnelHaPool) -> bool {
+    pool.active_count() > 0
+}
+
+/// Compute BLAKE3 tunnel registration proof without exposing the plaintext secret.
+pub fn compute_tunnel_auth_digest(tunnel_id: str, secret: std.Redacted<str>, conn_index: u16) -> str {
+    let msg: std.bytes.Bytes = std.bytes.Bytes.new()
+    msg.push_str("veriprox.tunnel.v1:")
+    msg.push_str(tunnel_id)
+    msg.push_byte(':')
+    msg.push_u64(conn_index.to_u64())
+    msg.push_byte(':')
+    msg.push_str(secret.expose())
+    let digest: [u8; 32] = std.hash.blake3(msg)
+    veriprox.core.hex_lower(digest, 16)
+}
+
+priv fn read_be_u32(raw: [u8], pos: u64) -> u32 {
+    (raw[pos].to_u32() << 24)
+        | (raw[pos + 1].to_u32() << 16)
+        | (raw[pos + 2].to_u32() << 8)
+        | raw[pos + 3].to_u32()
+}
+
+priv fn read_be_u64(raw: [u8], pos: u64) -> u64 {
+    let acc: u64 = 0
+    for i in 0..8u64 {
+        acc = (acc << 8) | raw[pos + i].to_u64()
+    }
+    acc
+}

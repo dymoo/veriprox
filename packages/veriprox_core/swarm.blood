@@ -1,0 +1,363 @@
+namespace veriprox.core
+
+/// Enforcement verdict returned by the Anti-Agent-Swarm Shield.
+@derive(Copy, Eq, Show)
+pub enum SwarmAction {
+    Allow
+    Throttle { retry_after_secs: u64, tarpit_ms: u64, mask_error: bool }
+    Block { status: u16, reason_code: u8, mask_error: bool }
+    Abort
+}
+
+pub fn SwarmAction.as_str(a: SwarmAction) -> str {
+    match a {
+        .Allow => "allow"
+        .Throttle { .. } => "throttle"
+        .Block { .. } => "block"
+        .Abort => "abort"
+    }
+}
+
+/// Snapshot of live swarm shield metrics for `/swarm/status` and Prometheus.
+@derive(Copy, std.Json, Eq, Show)
+pub struct SwarmStatusSnapshot {
+    pub in_flight_total: u64
+    pub distinct_principals_est: u64
+    pub poisoned_clusters: u64
+    pub trap_hits: u64
+    pub loop_breaks: u64
+    pub budget_denials: u64
+    pub mcp_tool_blocks: u64
+    pub sketch_memory_bytes: u64
+}
+
+/// Outcome of Layer-7 MCP JSON-RPC tool inspection via Blood's `pkg/jsonrpc`.
+@derive(Eq, Show)
+pub enum McpInspection {
+    NotApplicable
+    Allowed { method: str, tool: Option<str> }
+    Blocked { reason: str }
+}
+
+/// Per-route bounded Anti-Agent-Swarm Shield built directly on Blood's pure
+/// first-party packages (`pkg/sketch`, `pkg/ratelimit`, `pkg/jsonrpc`, `std.SecureMap`):
+/// - `sketch.CountMin` (with `add_conservative_hash` + BLAKE3 pre-hashing): fixed-memory Sybil-proof frequency tracking
+/// - `sketch.HyperLogLog`: distinct cluster cardinality tracking for coordinated swarm detection
+/// - `sketch.Bloom`: O(1) cache-line-blocked poisoned cluster lookup
+/// - `ratelimit.KeyedLimiter<u64>`: exact 128-bit rational GCRA cost-weighted budgets
+/// - `std.SecureMap`: HashDoS-safe in-flight concurrency & loop-detection counters
+pub struct SwarmShield {
+    pub sip_key: std.crypto.SipKey
+    pub route_in_flight: std.SecureMap<str, u64>
+    pub principal_in_flight: std.SecureMap<str, u64>
+    pub cost_sketch: sketch.CountMin
+    pub loop_sketch: sketch.CountMin
+    pub cluster_hll: sketch.HyperLogLog
+    pub poisoned_bloom: sketch.Bloom
+    pub poisoned_exact: std.SecureMap<str, bool>
+    pub rate_limiters: std.SecureMap<str, ratelimit.KeyedLimiter<u64>>
+    pub total_requests: u64
+    pub total_errors: u64
+    pub trap_hits: u64
+    pub loop_breaks: u64
+    pub budget_denials: u64
+    pub mcp_tool_blocks: u64
+    pub window_start_ms: u64
+}
+
+pub fn SwarmShield.new(sip_key: std.crypto.SipKey, seed: u64) -> SwarmShield fails { sketch.Error } {
+    let cost_sketch = sketch.CountMin.with_dimensions(512, 4, seed)?
+    let loop_sketch = sketch.CountMin.with_dimensions(512, 4, seed + 1)?
+    let cluster_hll = sketch.HyperLogLog.new(10u8, seed + 2)?
+    let poisoned_bloom = sketch.Bloom.with_fpr(4096, 0.01, seed + 3)?
+    SwarmShield {
+        sip_key,
+        route_in_flight: std.SecureMap.with_key<str, u64>(sip_key),
+        principal_in_flight: std.SecureMap.with_key<str, u64>(sip_key),
+        cost_sketch,
+        loop_sketch,
+        cluster_hll,
+        poisoned_bloom,
+        poisoned_exact: std.SecureMap.with_key<str, bool>(sip_key),
+        rate_limiters: std.SecureMap.with_key<str, ratelimit.KeyedLimiter<u64>>(sip_key),
+        total_requests: 0,
+        total_errors: 0,
+        trap_hits: 0,
+        loop_breaks: 0,
+        budget_denials: 0,
+        mcp_tool_blocks: 0,
+        window_start_ms: 0,
+    }
+}
+
+/// Bucket an IP address to its Sybil-resistant subnet prefix (`/24` IPv4, `/48` IPv6)
+/// combined with the client's TLS JA4 fingerprint.
+pub fn derive_cluster_principal(peer_ip: str, ja4: str) -> str {
+    let subnet = bucket_ip_subnet(peer_ip)
+    "$subnet|$ja4"
+}
+
+/// Inspect a JSON-RPC 2.0 MCP request body using Blood's `pkg/jsonrpc` + `std.json.Cursor`.
+/// Enforces `allowed_tools` and `denied_tools` in `O(n)` without unbounded allocations.
+pub fn inspect_mcp_jsonrpc(body: [u8], policy: McpPolicyConfig) -> McpInspection {
+    if !policy.enabled { return .NotApplicable }
+    if body.len() == 0 { return .NotApplicable }
+    if body.len() > policy.max_body_bytes {
+        return .Blocked { reason: "mcp payload exceeds max_body_bytes" }
+    }
+
+    let req_view = match try jsonrpc.parse_request_view(body) {
+        .Ok(rv) => rv
+        .Err(_) => return .Blocked { reason: "malformed JSON-RPC 2.0 MCP envelope" }
+    }
+    let method_str = (try std.text.from_utf8_slice(req_view.method_raw)).ok() ?? ""
+
+    if method_str == "tools/call" {
+        if !req_view.has_params || req_view.params_raw.len() == 0 {
+            return .Blocked { reason: "mcp tools/call missing params object" }
+        }
+        let cur = std.json.Cursor.new(req_view.params_raw)
+        let tool_name = (try cur.opt_str("name")).ok() ?? .None
+        let tool = match tool_name {
+            .Some(t) if !t.is_empty() => t
+            _ => return .Blocked { reason: "mcp tools/call missing params.name" }
+        }
+
+        // Explicit denylist always wins (fail-closed)
+        for i in 0..policy.denied_tools.len() {
+            if policy.denied_tools[i] == tool {
+                return .Blocked { reason: "mcp tool \"$tool\" is explicitly denied" }
+            }
+        }
+        // If allowlist is non-empty, only listed tools are permitted
+        if !policy.allowed_tools.is_empty() {
+            let allowed: bool = false
+            for i in 0..policy.allowed_tools.len() {
+                if policy.allowed_tools[i] == tool {
+                    allowed = true
+                    break
+                }
+            }
+            if !allowed {
+                return .Blocked { reason: "mcp tool \"$tool\" is not in route allowed_tools" }
+            }
+        }
+        return .Allowed { method: method_str, tool: .Some(tool) }
+    }
+
+    .Allowed { method: method_str, tool: .None }
+}
+
+/// Evaluate all Anti-Agent-Swarm defenses for a route and acquire a concurrency slot on `.Allow`.
+/// Returns `(SwarmAction, slot_acquired: bool)`.
+pub fn SwarmShield.check_and_acquire(
+    mut sh: SwarmShield,
+    route_id: str,
+    cfg: SwarmConfig,
+    principal: str,
+    method: str,
+    canonical_path: str,
+    body: [u8],
+    now_ms: u64,
+) -> (SwarmAction, bool) {
+    if !cfg.enabled { return (.Allow, false) }
+
+    // Rotate fixed-memory sketches every `window_secs`
+    let window_ms = cfg.window_secs * 1000
+    if sh.window_start_ms == 0 {
+        sh.window_start_ms = now_ms
+    } else if now_ms >= sh.window_start_ms && (now_ms - sh.window_start_ms) >= window_ms {
+        sh.cost_sketch.clear()
+        sh.loop_sketch.clear()
+        sh.window_start_ms = now_ms
+    }
+
+    sh.total_requests += 1
+    let (ph1, ph2) = blake3_hash_pair("veriprox.swarm.principal", principal)
+    sh.cluster_hll.add_hash(ph1)
+
+    let under_pressure = is_under_anomaly_pressure(sh, cfg)
+    let mask = cfg.mask_errors_under_pressure && under_pressure
+
+    // 1. Honeypot trap_paths -> immediately poison cluster and Abort!
+    for i in 0..cfg.trap_paths.len() {
+        if canonical_path == cfg.trap_paths[i] || canonical_path.starts_with(cfg.trap_paths[i]) {
+            sh.trap_hits += 1
+            sh.poisoned_bloom.insert_bytes(principal)
+            if sh.poisoned_exact.len() < 4096 {
+                sh.poisoned_exact.insert(principal.clone(), true)
+            }
+            return (.Abort, false)
+        }
+    }
+
+    // 2. Poisoned cluster fast rejection via `sketch.Bloom` + exact confirmation
+    if sh.poisoned_bloom.contains_bytes(principal) && sh.poisoned_exact.contains_str(principal) {
+        return (.Abort, false)
+    }
+
+    // 3. Layer-7 MCP JSON-RPC tool allowlist/denylist inspection
+    if cfg.mcp is .Some(mcp_pol) {
+        if inspect_mcp_jsonrpc(body, mcp_pol) is .Blocked { .. } {
+            sh.mcp_tool_blocks += 1
+            return (.Block { status: 403, reason_code: 4, mask_error: mask }, false)
+        }
+    }
+
+    // 4. Hard concurrency ceilings (per-route & per-principal)
+    let cur_route = sh.route_in_flight.get_cloned_str(route_id) ?? 0
+    if cur_route >= cfg.max_in_flight {
+        return (.Throttle { retry_after_secs: 2, tarpit_ms: cfg.tarpit_delay_ms, mask_error: mask }, false)
+    }
+    let pk = "$route_id|$principal"
+    let cur_prin = sh.principal_in_flight.get_cloned_str(pk) ?? 0
+    if cur_prin >= cfg.max_principal_in_flight {
+        return (.Throttle { retry_after_secs: 2, tarpit_ms: cfg.tarpit_delay_ms, mask_error: mask }, false)
+    }
+
+    // 5. Runaway retry-loop circuit breaker via conservative CountMin sketch
+    if cfg.loop_detect_max_repeats > 0 {
+        let loop_key = "$route_id|$principal|$method|$canonical_path"
+        let (lh1, lh2) = blake3_hash_pair("veriprox.swarm.loop", loop_key)
+        sh.loop_sketch.add_conservative_hash(lh1, lh2, 1)
+        let seen_repeats = sh.loop_sketch.estimate_hash(lh1, lh2)
+        if seen_repeats > cfg.loop_detect_max_repeats {
+            sh.loop_breaks += 1
+            return (.Throttle { retry_after_secs: 5, tarpit_ms: cfg.tarpit_delay_ms, mask_error: mask }, false)
+        }
+    }
+
+    // 6. Cost-weighted budget enforcement (combining CountMin sketch + exact GCRA `pkg/ratelimit`)
+    let cost = std.num.max(cfg.request_cost, 1)
+    if cfg.principal_budget_per_window > 0 {
+        sh.cost_sketch.add_conservative_hash(ph1, ph2, cost)
+        let est_cost = sh.cost_sketch.estimate_hash(ph1, ph2)
+        if est_cost > cfg.principal_budget_per_window {
+            sh.budget_denials += 1
+            return (.Throttle { retry_after_secs: cfg.window_secs, tarpit_ms: cfg.tarpit_delay_ms, mask_error: mask }, false)
+        }
+
+        // Also enforce exact GCRA pacing using `ratelimit.KeyedLimiter`
+        let now_ns = now_ms * 1_000_000
+        let allowed_gcra = check_route_gcra(mut sh, route_id, cfg, ph1, cost, now_ns)
+        if !allowed_gcra {
+            sh.budget_denials += 1
+            return (.Throttle { retry_after_secs: 1, tarpit_ms: cfg.tarpit_delay_ms, mask_error: mask }, false)
+        }
+    }
+
+    // Acquire concurrency slots
+    sh.route_in_flight.insert(route_id.clone(), cur_route + 1)
+    sh.principal_in_flight.insert(pk, cur_prin + 1)
+    (.Allow, true)
+}
+
+/// Release acquired concurrency slots and charge any dynamic `X-Veriprox-Cost` reported by upstream.
+pub fn SwarmShield.release_and_charge(
+    mut sh: SwarmShield,
+    route_id: str,
+    principal: str,
+    slot_held: bool,
+    status: u16,
+    extra_upstream_cost: u64,
+) {
+    if status >= 400 {
+        sh.total_errors += 1
+    }
+    if extra_upstream_cost > 0 {
+        let (ph1, ph2) = blake3_hash_pair("veriprox.swarm.principal", principal)
+        sh.cost_sketch.add_conservative_hash(ph1, ph2, extra_upstream_cost)
+    }
+    if !slot_held { return }
+
+    let cur_route = sh.route_in_flight.get_cloned_str(route_id) ?? 0
+    if cur_route > 1 {
+        sh.route_in_flight.insert(route_id.clone(), cur_route - 1)
+    } else {
+        let _ = sh.route_in_flight.remove(route_id)
+    }
+
+    let pk = "$route_id|$principal"
+    let cur_prin = sh.principal_in_flight.get_cloned_str(pk) ?? 0
+    if cur_prin > 1 {
+        sh.principal_in_flight.insert(pk, cur_prin - 1)
+    } else {
+        let _ = sh.principal_in_flight.remove(pk)
+    }
+}
+
+/// Snapshot of swarm shield telemetry for Admin API & Prometheus.
+pub fn SwarmShield.snapshot(sh: SwarmShield) -> SwarmStatusSnapshot {
+    let total_in_flight: u64 = 0
+    let vals = sh.route_in_flight.values_view()
+    for i in 0..vals.len() {
+        total_in_flight += vals[i]
+    }
+    let sketch_mem = sh.cost_sketch.memory_bytes()
+        + sh.loop_sketch.memory_bytes()
+        + sh.cluster_hll.memory_bytes()
+        + sh.poisoned_bloom.memory_bytes()
+    SwarmStatusSnapshot {
+        in_flight_total: total_in_flight,
+        distinct_principals_est: sh.cluster_hll.estimate().to_u64(),
+        poisoned_clusters: sh.poisoned_exact.len(),
+        trap_hits: sh.trap_hits,
+        loop_breaks: sh.loop_breaks,
+        budget_denials: sh.budget_denials,
+        mcp_tool_blocks: sh.mcp_tool_blocks,
+        sketch_memory_bytes: sketch_mem,
+    }
+}
+
+priv fn check_route_gcra(
+    mut sh: SwarmShield,
+    route_id: str,
+    cfg: SwarmConfig,
+    principal_hash: u64,
+    cost: u64,
+    now_ns: u64,
+) -> bool {
+    let per_sec = std.num.max(cfg.principal_budget_per_window / std.num.max(cfg.window_secs, 1), 1)
+    let burst = std.num.max(cfg.principal_budget_per_window, cost)
+    let lim: ratelimit.KeyedLimiter<u64> = match sh.rate_limiters.remove(route_id) {
+        .Some(existing) => existing
+        .None => {
+            let kcfg = ratelimit.KeyedConfig.per_second(per_sec, burst)
+            ratelimit.KeyedLimiter.new<u64>(kcfg) catch {
+                ratelimit.Error.InvalidConfig | ratelimit.Error.KeyLimitReached => return false
+            }
+        }
+    }
+    let decision = lim.check_n(principal_hash, now_ns, cost) catch {
+        ratelimit.Error.InvalidConfig | ratelimit.Error.KeyLimitReached => .ExceedsBurst
+    }
+    sh.rate_limiters.insert(route_id.clone(), move lim)
+    decision.is_allowed()
+}
+
+priv fn is_under_anomaly_pressure(sh: SwarmShield, cfg: SwarmConfig) -> bool {
+    if sh.total_requests < 20 { return false }
+    sh.total_errors * 100 >= sh.total_requests * cfg.global_anomaly_error_ratio_pct
+}
+
+priv fn bucket_ip_subnet(peer_ip: str) -> str {
+    let ip = match try std.sys.IpAddr.parse(peer_ip.trim()) {
+        .Ok(addr) => addr
+        .Err(_) => return "unknown"
+    }
+    match ip {
+        .V4(v4) => {
+            let bits = v4.bits()
+            let a = (bits >> 24) & 0xff
+            let b = (bits >> 16) & 0xff
+            let c = (bits >> 8) & 0xff
+            "$a.$b.$c.0/24"
+        }
+        .V6(v6) => {
+            let prefix48 = v6.hi >> 16
+            "v6:$prefix48::/48"
+        }
+    }
+}
+
+

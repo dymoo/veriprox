@@ -1,0 +1,215 @@
+namespace veriprox.server
+
+priv fn make_test_sip() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes(b"server-test-key!")
+}
+
+test "zero-socket @derive(http.Api) Admin API: health, atomic reload, rollback, patch, and explain" {
+    let cfg = veriprox.core.default_standalone_config("127.0.0.1:9001")
+    let rt_val = RuntimeState.from_config(cfg.clone(), make_test_sip(), 42)?
+    let rt = std.sync.Shared.new_mutex<RuntimeState>(move rt_val)
+
+    provide { AdminApi.Live(move rt), AdminApi.Http.App, http.Call.Loopback } {
+        let client = AdminApi.Http.Client { base: "http://local" }
+
+        // 1. Initial health check
+        let h1 = client.health()?
+        assert h1.status == "ok"
+        assert h1.generation == 1
+        assert h1.routes_count == 1
+
+        // 2. Atomic reload with valid updated config -> generation 2
+        let cfg2 = veriprox.core.default_standalone_config("127.0.0.1:9002")
+        let rel = client.load_config(cfg2)?
+        assert rel.reloaded && rel.generation == 2
+
+        // 3. Invalid reload (`never_public_hosts` violation) -> fails & rolls back atomically!
+        let bad = veriprox.core.ProxyConfig {
+            routes: [
+                veriprox.core.RouteConfig {
+                    id: "bad-admin",
+                    hosts: ["admin.example.com"],
+                    gate: veriprox.core.SecurityGateConfig { r#type: "public" },
+                    upstream: .Some(veriprox.core.UpstreamConfig { endpoints: ["127.0.0.1:9009"] }),
+                },
+            ],
+        }
+        let bad_res = try client.load_config(bad)
+        assert bad_res.is_err()
+        // Previous config (generation 2, route default-api) MUST remain intact!
+        let h2 = client.health()?
+        assert h2.generation == 2
+        let live_cfg = client.get_config()?
+        assert live_cfg.routes[0].id == "default-api"
+
+        // 4. Atomic PATCH /config updates WAF thresholds live -> generation 3
+        let p_res = client.patch_config(AdminConfigPatch {
+            waf_block_threshold: .Some(65),
+            emit_access_logs: .Some(false),
+        })?
+        assert p_res.generation == 3
+        let patched_cfg = client.get_config()?
+        assert patched_cfg.waf.block_threshold == 65
+        assert !patched_cfg.observability.emit_access_logs
+
+        // 5. Route explanation endpoint
+        let expl = client.explain_route(ExplainRequest {
+            host: "api.example.com",
+            target: "/v1/orders",
+            method: "GET",
+            peer_ip: "127.0.0.1",
+        })?
+        assert expl.matched && expl.decision == "allow_forward"
+    }
+}
+
+test "zero-socket proxy E2E: header scrubbing, log redaction, healthcheck suppression, WAF, and metrics" {
+    let cfg = veriprox.core.default_standalone_config("127.0.0.1:9001")
+    let rt_val = RuntimeState.from_config(cfg, make_test_sip(), 77)?
+    let rt = std.sync.Shared.new_mutex<RuntimeState>(move rt_val)
+    defer std.sync.Shared.release_mutex(move rt)
+
+    let m = ProxyMetrics.new()?
+    defer m.close()
+
+    let mock_up = std.sync.Shared.new_mutex<MockUpstreamState>(MockUpstreamState {
+        reply: MockUpstreamReply { status: 200, body: "origin-ok", extra_cost: 0 },
+    })
+    let mock_up_chk = mock_up.share()
+    defer std.sync.Shared.release_mutex(move mock_up_chk)
+
+    let ring = std.sync.Shared.new_mutex<AuditRingBuffer>(AuditRingBuffer.new(64))
+    let ring_chk = ring.share()
+    defer std.sync.Shared.release_mutex(move ring_chk)
+
+    provide { std.sys.Clock.Fixed, Upstream.Mock(move mock_up), AuditSink.Memory(move ring) } {
+        // 1. Benign request with spoofed identity headers & sensitive Authorization/token query
+        let req1 = veriprox.core.IncomingRequest {
+            method: "GET",
+            raw_target: "/api/items?token=TOP_SECRET_123&page=1",
+            version_minor: 1,
+            host: "api.example.com",
+            headers: [
+                veriprox.core.HeaderPair { name: "Host", value: "api.example.com" },
+                veriprox.core.HeaderPair { name: "Authorization", value: "Bearer SECRET_JWT_999" },
+                veriprox.core.HeaderPair { name: "X-Authentik-Username", value: "evil-admin" },
+                veriprox.core.HeaderPair { name: "X-Forwarded-For", value: "127.0.0.1" },
+            ],
+            body: [],
+            peer_ip: "198.51.100.7",
+            sni: .None,
+            via_tunnel: false,
+            verified_access_sub: .None,
+            tls_hello: .None,
+            now_ms: 1000,
+        }
+        let resp1 = handle_incoming_request(rt, m, req1)
+        assert resp1.status == 200
+        assert std.text.from_utf8(resp1.body)? == "origin-ok"
+
+        // Upstream MUST NOT have seen X-Authentik-Username or X-Forwarded-For
+        std.sync.Shared.with_mutex(mock_up_chk) { s =>
+            assert s.received_count == 1
+            for i in 0..s.last_headers.len() {
+                assert !veriprox.core.is_identity_header(s.last_headers[i].name)
+            }
+        }
+
+        // AuditSink.Memory MUST have redacted both secrets!
+        std.sync.Shared.with_mutex(ring_chk) { r =>
+            assert r.lines.len() == 1
+            assert !r.lines[0].contains("SECRET_JWT_999")
+            assert !r.lines[0].contains("TOP_SECRET_123")
+            assert r.lines[0].contains("[REDACTED]")
+        }
+
+        // 2. 2xx `/healthz` request MUST be suppressed from noisy access logs!
+        let req_hc = veriprox.core.IncomingRequest {
+            method: "GET",
+            raw_target: "/healthz",
+            version_minor: 1,
+            host: "api.example.com",
+            headers: [veriprox.core.HeaderPair { name: "Host", value: "api.example.com" }],
+            body: [],
+            peer_ip: "127.0.0.1",
+            sni: .None,
+            via_tunnel: false,
+            verified_access_sub: .None,
+            tls_hello: .None,
+            now_ms: 1001,
+        }
+        let resp_hc = handle_incoming_request(rt, m, req_hc)
+        assert resp_hc.status == 200
+        std.sync.Shared.with_mutex(ring_chk) { r =>
+            assert r.lines.len() == 1
+            assert r.suppressed_count == 1
+        }
+
+        // 3. SQLi attack MUST be blocked by Day-0 WAF with 403 and NEVER reach upstream
+        let req_sqli = veriprox.core.IncomingRequest {
+            method: "GET",
+            raw_target: "/api/items?q=' OR '1'='1",
+            version_minor: 1,
+            host: "api.example.com",
+            headers: [veriprox.core.HeaderPair { name: "Host", value: "api.example.com" }],
+            body: [],
+            peer_ip: "203.0.113.9",
+            sni: .None,
+            via_tunnel: false,
+            verified_access_sub: .None,
+            tls_hello: .None,
+            now_ms: 1002,
+        }
+        let resp_sqli = handle_incoming_request(rt, m, req_sqli)
+        assert resp_sqli.status == 403
+        std.sync.Shared.with_mutex(mock_up_chk) { s =>
+            assert s.received_count == 2 // unchanged by blocked SQLi
+        }
+
+        // 4. Dedicated peer-CIDR-gated `:2020/metrics` exporter (`trie.IpTable`!)
+        let (m_ok, m_om, m_deny) = std.sync.Shared.with_mutex(rt) { st =>
+            (
+                render_metrics_response(st.router, m, "127.0.0.1", false),
+                render_metrics_response(st.router, m, "10.42.0.5", true),
+                render_metrics_response(st.router, m, "203.0.113.99", false),
+            )
+        }
+        assert m_ok.status == 200
+        assert m_om.status == 200
+        assert m_deny.status == 403
+        if m_ok.body is .Text(prom_text) {
+            assert prom_text.contains("veriprox_requests_total")
+            assert prom_text.contains("veriprox_request_duration_seconds_bucket")
+            assert prom_text.contains("veriprox_waf_decisions_total")
+        } else {
+            assert false
+        }
+        if m_om.body is .Text(om_text) {
+            assert om_text.contains("# EOF")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "deterministic CLI commands via MemFs and Stdio.Capture" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let cfg = veriprox.core.default_standalone_config("127.0.0.1:9001")
+        std.sys.write_text("/cfg.json", std.json.encode(cfg))?
+
+        let rc = run_cli_command(CliArgs {
+            config: "/cfg.json",
+            validate: true,
+            schema: false,
+            k8s_crds: false,
+            explain_host: "",
+            explain_path: "/",
+            explain_method: "GET",
+            explain_peer: "127.0.0.1",
+            serve: false,
+        })
+        assert rc == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"ok\":true")
+    }
+}

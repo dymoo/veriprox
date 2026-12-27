@@ -1,0 +1,379 @@
+namespace veriprox.core
+
+/// Unambiguous body framing determined by the strict HTTP/1.1 validator.
+/// Mirrors `Veriprox.Framing.BodyFraming` in Lean 4 (`proofs/Veriprox/Framing.lean`).
+@derive(Copy, Eq, Show)
+pub enum BodyFraming {
+    NoBody
+    ContentLength(u64)
+    Chunked
+}
+
+/// Errors rejected fail-closed by the HTTP/1.1 parser & framing validator.
+@derive(Copy, Eq, Show)
+pub enum FramingError {
+    Incomplete
+    RequestLineTooLong
+    HeadersTooLarge
+    TooManyHeaders
+    MalformedRequestLine
+    UnsupportedVersion
+    BareLineEnding
+    HeaderNameWhitespace
+    ObsFoldHeader
+    MalformedHeader
+    MissingHost
+    DuplicateHost
+    SmugglingClTeConflict
+    ConflictingContentLength
+    InvalidContentLength
+    UnsupportedTransferEncoding
+    BodyTooLarge
+    MalformedChunk
+    ChunkTooLarge
+}
+
+/// Strict parsed HTTP/1.1 request head with unambiguous framing.
+@derive(Eq, Show)
+pub struct ParsedHttp1Request {
+    pub method: str
+    pub target: str
+    pub version_minor: u8
+    pub host: str
+    pub headers: Vec<HeaderPair>
+    pub framing: BodyFraming
+    pub keep_alive: bool
+    pub head_len: u64
+}
+
+/// Parse and strictly validate an HTTP/1.1 request head from `raw`.
+///
+/// Proved invariants (Lean 4 `proofs/Veriprox/Framing.lean` + `pkg/verify`):
+/// - Rejects any request carrying both `Content-Length` and `Transfer-Encoding` (CL+TE smuggling).
+/// - Rejects conflicting duplicate `Content-Length` headers.
+/// - Rejects whitespace before `:` in header names and obs-fold continuations.
+/// - Rejects bare `\r` or bare `\n` line endings.
+/// - Rejects `HTTP/1.1` requests lacking a single unambiguous `Host` header.
+/// - Enforces all `LimitsConfig` byte and count ceilings with checked arithmetic.
+pub fn parse_http1_head(raw: [u8], limits: LimitsConfig) -> ParsedHttp1Request fails { FramingError } {
+    if raw.len() == 0 { fail .Incomplete }
+
+    // Find end of header block `\r\n\r\n` within `limits.max_header_bytes`
+    let scan_limit = std.num.min(raw.len(), limits.max_header_bytes)
+    let head_end: Option<u64> = find_crlf_crlf(raw, scan_limit)
+    let end_idx = match head_end {
+        .Some(pos) => pos
+        .None => {
+            if raw.len() >= limits.max_header_bytes {
+                fail .HeadersTooLarge
+            }
+            fail .Incomplete
+        }
+    }
+    let head_len = end_idx + 4
+
+    // Validate no bare CR or bare LF anywhere in the head block [0..end_idx+2]
+    check_no_bare_line_endings(raw, end_idx + 2)?
+
+    // First line = Request-Line: METHOD SP request-target SP HTTP/1.x
+    let first_crlf = find_crlf(raw, 0, end_idx + 2) ?? fail .MalformedRequestLine
+    if first_crlf > limits.max_request_line_bytes {
+        fail .RequestLineTooLong
+    }
+    let req_line = std.text.from_utf8_slice(raw[0..first_crlf]) catch {
+        _ => fail .MalformedRequestLine
+    }
+    let (method, target, version_minor) = parse_request_line(req_line)?
+
+    // Parse header lines
+    let headers: Vec<HeaderPair> = []
+    let cl_value: Option<u64> = .None
+    let has_te: bool = false
+    let host_value: Option<str> = .None
+    let conn_close: bool = false
+    let conn_keepalive: bool = false
+
+    let cursor: u64 = first_crlf + 2
+    while cursor < end_idx {
+        let next_crlf = find_crlf(raw, cursor, end_idx + 2) ?? fail .MalformedHeader
+        if next_crlf == cursor { break }
+        if headers.len() >= limits.max_header_count {
+            fail .TooManyHeaders
+        }
+
+        // Reject obs-fold (line starting with SP or HTAB)
+        let first_b = raw[cursor]
+        if first_b == ' ' || first_b == '\t' {
+            fail .ObsFoldHeader
+        }
+
+        // Find colon separator
+        let colon_pos: Option<u64> = .None
+        for i in cursor..next_crlf {
+            let b = raw[i]
+            if b == ':' {
+                colon_pos = .Some(i)
+                break
+            }
+            if b == ' ' || b == '\t' {
+                fail .HeaderNameWhitespace
+            }
+            if !is_http_tchar(b) {
+                fail .MalformedHeader
+            }
+        }
+        let colon = match colon_pos {
+            .Some(c) if c > cursor => c
+            _ => fail .MalformedHeader
+        }
+
+        let name_str = std.text.from_utf8_slice(raw[cursor..colon]) catch {
+            _ => fail .MalformedHeader
+        }
+        let val_start = trim_ows_left(raw, colon + 1, next_crlf)
+        let val_end = trim_ows_right(raw, val_start, next_crlf)
+        let val_str = std.text.from_utf8_slice(raw[val_start..val_end]) catch {
+            _ => fail .MalformedHeader
+        }
+        // Reject CTL bytes inside header value (except HTAB)
+        for vi in val_start..val_end {
+            let vb = raw[vi]
+            if (vb < 0x20 && vb != '\t') || vb == 0x7f {
+                fail .MalformedHeader
+            }
+        }
+
+        if eq_ascii_icase(name_str, "host") {
+            if host_value.is_some() { fail .DuplicateHost }
+            if val_str.is_empty() { fail .MalformedHeader }
+            host_value = .Some(val_str.clone())
+        } else if eq_ascii_icase(name_str, "content-length") {
+            let parsed_cl = parse_strict_content_length(val_str)?
+            if parsed_cl > limits.max_body_bytes {
+                fail .BodyTooLarge
+            }
+            match cl_value {
+                .Some(prev) => {
+                    if prev != parsed_cl { fail .ConflictingContentLength }
+                }
+                .None => { cl_value = .Some(parsed_cl) }
+            }
+        } else if eq_ascii_icase(name_str, "transfer-encoding") {
+            // Only single canonical "chunked" transfer coding is permitted
+            if has_te || !eq_ascii_icase(val_str, "chunked") {
+                fail .UnsupportedTransferEncoding
+            }
+            has_te = true
+        } else if eq_ascii_icase(name_str, "connection") {
+            if contains_ascii_icase(val_str, "close") { conn_close = true }
+            if contains_ascii_icase(val_str, "keep-alive") { conn_keepalive = true }
+        }
+
+        headers.push(HeaderPair { name: name_str, value: val_str })
+        cursor = next_crlf + 2
+    }
+
+    // Request-smuggling impossibility: NEVER permit both CL and TE
+    if has_te && cl_value.is_some() {
+        fail .SmugglingClTeConflict
+    }
+
+    // HTTP/1.1 requires Host
+    let host = match host_value {
+        .Some(h) => h
+        .None => {
+            if version_minor >= 1 { fail .MissingHost }
+            ""
+        }
+    }
+
+    let framing: BodyFraming = if has_te {
+        .Chunked
+    } else if cl_value is .Some(n) {
+        if n == 0 { .NoBody } else { .ContentLength(n) }
+    } else {
+        .NoBody
+    }
+
+    let keep_alive = if version_minor >= 1 { !conn_close } else { conn_keepalive && !conn_close }
+
+    ParsedHttp1Request {
+        method,
+        target,
+        version_minor,
+        host,
+        headers,
+        framing,
+        keep_alive,
+        head_len,
+    }
+}
+
+/// Strictly decode an HTTP/1.1 chunked transfer-encoded body within bounded limits.
+pub fn decode_chunked_body(raw: [u8], max_chunk: u64, max_body: u64) -> Vec<u8> fails { FramingError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while true {
+        let crlf = find_crlf(raw, pos, raw.len()) ?? fail .Incomplete
+        if crlf == pos { fail .MalformedChunk }
+
+        // Parse hex chunk size (optional `;ext` ignored only if well-formed, no bare CR/LF)
+        let size_end = crlf
+        for i in pos..crlf {
+            if raw[i] == ';' {
+                size_end = i
+                break
+            }
+        }
+        let chunk_size = parse_hex_u64(raw[pos..size_end])?
+        if chunk_size > max_chunk { fail .ChunkTooLarge }
+        pos = crlf + 2
+
+        if chunk_size == 0 {
+            // Must end with CRLF (empty trailer block)
+            if pos + 2 > raw.len() { fail .Incomplete }
+            if raw[pos] != '\r' || raw[pos + 1] != '\n' {
+                // Skip well-formed trailer headers until blank CRLF
+                let trailer_end = find_crlf_crlf(raw[pos..], raw.len() - pos) ?? fail .Incomplete
+                let _ = trailer_end
+            }
+            return std.bytes.Bytes.into_vec(move out)
+        }
+
+        let new_total = std.u64.checked_add(out.len(), chunk_size) catch {
+            _ => fail .BodyTooLarge
+        }
+        if new_total > max_body { fail .BodyTooLarge }
+        if pos + chunk_size + 2 > raw.len() { fail .Incomplete }
+        if raw[pos + chunk_size] != '\r' || raw[pos + chunk_size + 1] != '\n' {
+            fail .MalformedChunk
+        }
+        out.push_bytes(raw[pos..pos + chunk_size])
+        pos += chunk_size + 2
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_request_line(line: str) -> (str, str, u8) fails { FramingError } {
+    // Exactly two single SP separators
+    let sp1: Option<u64> = .None
+    let sp2: Option<u64> = .None
+    for i in 0..line.len() {
+        if line.byte(i) == ' ' {
+            if sp1.is_none() {
+                sp1 = .Some(i)
+            } else if sp2.is_none() {
+                sp2 = .Some(i)
+            } else {
+                fail .MalformedRequestLine
+            }
+        }
+    }
+    let i1 = sp1 ?? fail .MalformedRequestLine
+    let i2 = sp2 ?? fail .MalformedRequestLine
+    if i1 == 0 || i2 <= i1 + 1 || i2 + 1 >= line.len() {
+        fail .MalformedRequestLine
+    }
+
+    let method_view: view str = line[0..i1]
+    for k in 0..method_view.len() {
+        if !is_http_tchar(method_view.byte(k)) { fail .MalformedRequestLine }
+    }
+    let target_view: view str = line[i1 + 1..i2]
+    let ver_view: view str = line[i2 + 1..]
+
+    let minor: u8 = if ver_view == "HTTP/1.1" {
+        1
+    } else if ver_view == "HTTP/1.0" {
+        0
+    } else {
+        fail .UnsupportedVersion
+    }
+
+    (method_view.to_owned(), target_view.to_owned(), minor)
+}
+
+priv fn parse_strict_content_length(s: str) -> u64 fails { FramingError } {
+    if s.len() == 0 || s.len() > 20 { fail .InvalidContentLength }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { fail .InvalidContentLength }
+        let d = (b - '0').to_u64()
+        let mul = std.u64.checked_mul(acc, 10) catch { _ => fail .InvalidContentLength }
+        acc = std.u64.checked_add(mul, d) catch { _ => fail .InvalidContentLength }
+    }
+    acc
+}
+
+priv fn parse_hex_u64(bytes: [u8]) -> u64 fails { FramingError } {
+    if bytes.len() == 0 || bytes.len() > 16 { fail .MalformedChunk }
+    let acc: u64 = 0
+    for i in 0..bytes.len() {
+        let nib = hex_nibble(bytes[i]) ?? fail .MalformedChunk
+        let mul = std.u64.checked_mul(acc, 16) catch { _ => fail .ChunkTooLarge }
+        acc = std.u64.checked_add(mul, nib.to_u64()) catch { _ => fail .ChunkTooLarge }
+    }
+    acc
+}
+
+priv fn find_crlf(raw: [u8], start: u64, limit: u64) -> Option<u64> {
+    if limit < start + 2 { return .None }
+    let end = limit - 1
+    for i in start..end {
+        if raw[i] == '\r' && raw[i + 1] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_crlf_crlf(raw: [u8], limit: u64) -> Option<u64> {
+    if limit < 4 { return .None }
+    let end = limit - 3
+    for i in 0..end {
+        if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn check_no_bare_line_endings(raw: [u8], limit: u64) fails { FramingError } {
+    let i: u64 = 0
+    while i < limit {
+        let b = raw[i]
+        if b == '\r' {
+            if i + 1 >= limit || raw[i + 1] != '\n' {
+                fail .BareLineEnding
+            }
+            i += 2
+        } else if b == '\n' {
+            fail .BareLineEnding
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn trim_ows_left(raw: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+    i
+}
+
+priv fn trim_ows_right(raw: [u8], start: u64, end: u64) -> u64 {
+    let i = end
+    while i > start && (raw[i - 1] == ' ' || raw[i - 1] == '\t') { i -= 1 }
+    i
+}
+
+priv fn is_http_tchar(b: u8) -> bool {
+    if b >= 'a' && b <= 'z' { return true }
+    if b >= 'A' && b <= 'Z' { return true }
+    if b >= '0' && b <= '9' { return true }
+    match b {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true
+        _ => false
+    }
+}

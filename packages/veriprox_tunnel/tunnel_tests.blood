@@ -1,0 +1,186 @@
+namespace veriprox.tunnel
+
+priv fn sample_seed() -> [u8; 32] {
+    let seed: [u8; 32] = [7u8; 32]
+    seed
+}
+
+test "tunnelrpc binary frame codec round-trips and rejects malformed wire frames" {
+    let orig = TunnelFrame {
+        kind: .RegisterConnection,
+        conn_index: 3,
+        stream_id: 987654321,
+        payload: std.bytes.of_str(r#"{"tunnel_id":"t-1"}"#),
+    }
+    let wire = encode_frame(orig)?
+    let decoded = decode_frame(wire.view_of())?
+    assert decoded == orig
+
+    assert (try decode_frame(b"BAD!0123456789012345")) == .Err(.BadMagic)
+    assert (try decode_frame(b"VPTR")) == .Err(.TruncatedFrame)
+}
+
+test "fail-closed Cloudflare Access JWT verifier via pkg/jwt Ed25519 + AccessJwks.Static" {
+    let now: i64 = 1_750_000_000
+    let sk = jwt.SigningKey.ed25519_from_array(sample_seed())
+    let vk = sk.verifying_key()?
+
+    let ks = JwksKeySet.new()
+    ks.insert("cf-key-1", move vk, now + 3600)
+
+    let hdr = jwt.Header { alg: .EdDSA, typ: .Some("JWT"), kid: .Some("cf-key-1") }
+    let good_claims = jwt.Claims {
+        iss: .Some("https://example-org.cloudflareaccess.com"),
+        sub: .Some("user-42"),
+        aud: .Some(.Single("aud-tag-alpha")),
+        exp: .Some(now + 600),
+        iat: .Some(now - 10),
+    }
+    let good_tok = jwt.sign(hdr.clone(), good_claims, sk)?
+
+    let expired_claims = jwt.Claims {
+        iss: .Some("https://example-org.cloudflareaccess.com"),
+        sub: .Some("user-42"),
+        aud: .Some(.Single("aud-tag-alpha")),
+        exp: .Some(now - 120),
+    }
+    let expired_tok = jwt.sign(hdr.clone(), expired_claims, sk)?
+
+    let wrong_aud_claims = jwt.Claims {
+        iss: .Some("https://example-org.cloudflareaccess.com"),
+        sub: .Some("user-42"),
+        aud: .Some(.Single("wrong-aud")),
+        exp: .Some(now + 600),
+    }
+    let wrong_aud_tok = jwt.sign(hdr.clone(), wrong_aud_claims, sk)?
+
+    provide { AccessJwks.Static(move ks) } {
+        let id = verify_access_jwt(good_tok, "example-org", ["aud-tag-alpha"], now)?
+        assert id.subject == "user-42"
+        assert id.key_id == "cf-key-1"
+
+        // Expired token MUST fail closed
+        assert (try verify_access_jwt(expired_tok, "example-org", ["aud-tag-alpha"], now)) == .Err(.TokenExpired)
+
+        // Wrong audience MUST fail closed
+        assert (try verify_access_jwt(wrong_aud_tok, "example-org", ["aud-tag-alpha"], now)) == .Err(.AudienceMismatch)
+
+        // Wrong team (issuer mismatch) MUST fail closed
+        assert (try verify_access_jwt(good_tok, "other-org", ["aud-tag-alpha"], now)) == .Err(.IssuerMismatch)
+
+        // Empty / alg:none token MUST fail closed
+        assert (try verify_access_jwt("", "example-org", ["aud-tag-alpha"], now)) == .Err(.MissingToken)
+        assert (try verify_access_jwt("eyJhbGciOiJub25lIn0.eyJzdWIiOiJhIn0.", "example-org", ["aud-tag-alpha"], now)).is_err()
+    }
+}
+
+test "HA 4-connection tunnel pool registration, partial failover, heartbeat, and Access-gated dispatch" {
+    let tunnel_cfg = veriprox.core.TunnelConfig {
+        name: "edge-main",
+        tunnel_id: "00000000-0000-0000-0000-000000000001",
+        account_tag: "acct-01",
+        transport: "quic",
+        ha_connections: 4,
+        private_hostnames: ["mcp.internal.example.com"],
+    }
+    let secret = std.Redacted.new("mock-tunnel-secret-value")
+    let edge_cfg = MockEdgeConfig {
+        expected_tunnel_id: tunnel_cfg.tunnel_id.clone(),
+        expected_secret: std.Redacted.new("mock-tunnel-secret-value"),
+        edge_location: "sjc01-mock",
+        fail_conn_index: .Some(2), // Simulate 1 of 4 edge slots temporarily down
+    }
+
+    provide { std.sys.Clock.Fixed, TunnelTransport.MockEdge(move edge_cfg) } {
+        let pool = TunnelHaPool.new(tunnel_cfg)
+        let active = register_ha_pool(mut pool, secret)?
+        assert active == 3
+        assert pool.is_healthy()
+        assert pool.active_count() == 3
+
+        let hb_ok = heartbeat_ha_pool(mut pool)
+        assert hb_ok == 3
+        assert pool.total_heartbeats == 3
+    }
+
+    // End-to-end tunnel request dispatch straight into linear ForwardPermit pipeline
+    let now: i64 = 1_750_000_000
+    let sk = jwt.SigningKey.ed25519_from_array(sample_seed())
+    let vk = sk.verifying_key()?
+    let ks = JwksKeySet.new()
+    ks.insert("cf-k1", move vk, now + 3600)
+
+    let tok = jwt.sign(
+        jwt.Header { alg: .EdDSA, kid: .Some("cf-k1") },
+        jwt.Claims {
+            iss: .Some("https://example-org.cloudflareaccess.com"),
+            sub: .Some("alice@example.com"),
+            aud: .Some(.Single("aud-portal-1")),
+            exp: .Some(now + 600),
+        },
+        sk,
+    )?
+
+    let proxy_cfg = veriprox.core.ProxyConfig {
+        routes: [
+            veriprox.core.RouteConfig {
+                id: "portal",
+                hosts: ["portal.example.com"],
+                gate: veriprox.core.SecurityGateConfig {
+                    r#type: "access_gated",
+                    team_name: .Some("example-org"),
+                    aud_tags: ["aud-portal-1"],
+                    require_tunnel: true,
+                },
+                upstream: .Some(veriprox.core.UpstreamConfig { endpoints: ["127.0.0.1:9002"] }),
+            },
+        ],
+    }
+    let router = veriprox.core.CompiledRouter.compile(proxy_cfg)?
+    let sip = std.crypto.SipKey.from_bytes(b"tunnel-test-key!")
+    let waf = veriprox.core.WafState.new(sip, 64, 32)
+    let swarm = veriprox.core.SwarmShield.new(sip, 11)?
+
+    provide { AccessJwks.Static(move ks) } {
+        // 1. Missing JWT fails closed (401)
+        let no_jwt_req = TunnelHttpRequest {
+            method: "GET",
+            host: "portal.example.com",
+            target: "/app",
+            headers: [veriprox.core.HeaderPair { name: "Host", value: "portal.example.com" }],
+        }
+        match move dispatch_tunnel_request(router, mut waf, mut swarm, no_jwt_req, now) {
+            .Ok(p) => {
+                let a = p.abort(mut waf, mut swarm, router.config.trust, 500, 0, 0)
+                a.suppress()
+                assert false
+            }
+            .Err(rej) => {
+                assert rej.status() == 401
+                rej.into_audit().suppress()
+            }
+        }
+
+        // 2. Valid signed Access JWT mints linear ForwardPermit directly
+        let authed_req = TunnelHttpRequest {
+            method: "GET",
+            host: "portal.example.com",
+            target: "/app",
+            headers: [
+                veriprox.core.HeaderPair { name: "Host", value: "portal.example.com" },
+                veriprox.core.HeaderPair { name: "Cf-Access-Jwt-Assertion", value: tok },
+            ],
+        }
+        match move dispatch_tunnel_request(router, mut waf, mut swarm, authed_req, now) {
+            .Ok(permit) => {
+                assert permit.route_id() == "portal"
+                let a = permit.complete(mut waf, mut swarm, router.config.trust, 200, 0, 10, 0)
+                a.suppress()
+            }
+            .Err(rej) => {
+                rej.into_audit().suppress()
+                assert false
+            }
+        }
+    }
+}

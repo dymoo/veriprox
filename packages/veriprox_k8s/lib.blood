@@ -1,0 +1,3 @@
+namespace veriprox.k8s
+
+pub fn api_group() -> str { "veriprox.io/v1alpha1" }

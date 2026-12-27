@@ -1,0 +1,13 @@
+/// `veriprox_k8s`: Day-1 Kubernetes ingress & CRD (`EdgePolicy`, `WafPolicy`,
+/// `TunnelRoute`) compiler, YAML CRD emitter (`pkg/yaml`), and API watcher over
+/// `http.Client` (tested zero-socket via `http.Client.Stub`).
+Package {
+    name: "veriprox_k8s"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "veriprox_core" }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

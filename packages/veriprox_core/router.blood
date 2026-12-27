@@ -1,0 +1,386 @@
+namespace veriprox.core
+
+/// Errors raised when compiling a `ProxyConfig` into radix & CIDR routing tables.
+@derive(Eq, Show)
+pub enum RouterCompileError {
+    InvalidCidr { cidr: str }
+    InvalidConfig { reason: str }
+}
+
+/// Compiled route entry pairing the original config with a `trie.RadixMap`
+/// for O(path_len) `deny_paths` checks.
+pub struct CompiledRoute {
+    pub index: u64
+    pub config: RouteConfig
+    pub deny_trie: trie.RadixMap<bool>
+}
+
+/// Precompiled radix + CIDR routing table backed by Blood's pure `pkg/trie`:
+/// - `trie.IpTable<bool>` (8-bit-stride IPv4/IPv6 longest-prefix CIDR tables)
+/// - `trie.RadixMap<Vec<u64>>` (per-host compressed Patricia trie for path prefix dispatch)
+pub struct CompiledRouter {
+    pub config: ProxyConfig
+    pub routes: Vec<CompiledRoute>
+    pub exact_hosts: Map<str, trie.RadixMap<Vec<u64>>>
+    pub wildcard_hosts: Vec<(str, trie.RadixMap<Vec<u64>>)>
+    pub owner_cidrs: trie.IpTable<bool>
+    pub internal_cidrs: trie.IpTable<bool>
+    pub tunnel_cidrs: trie.IpTable<bool>
+    pub metrics_cidrs: trie.IpTable<bool>
+}
+
+/// Outcome of matching a request `(host, canonical_path, method)` against `CompiledRouter`.
+@derive(Copy, Eq, Show)
+pub enum RouteMatch {
+    Matched(u64)
+    DeniedPath(u64)
+    MethodNotAllowed(u64)
+    NotFound
+}
+
+/// Agent-ready JSON route explanation returned by `GET /explain` and `--explain`.
+@derive(std.Json, Eq, Show)
+pub struct RouteExplanation {
+    pub matched: bool
+    pub route_id: Option<str>
+    pub canonical_path: Option<str>
+    pub gate_type: Option<str>
+    pub decision: str
+    pub reason: str
+    pub status_code: u16
+    pub upstream_endpoints: Vec<str>
+    pub waf_enabled: bool
+    pub swarm_enabled: bool
+}
+
+/// Compile a validated `ProxyConfig` into `trie.IpTable` and `trie.RadixMap` tables.
+pub fn CompiledRouter.compile(cfg: ProxyConfig) -> CompiledRouter fails { RouterCompileError } {
+    let report = validate_config(cfg)
+    if !report.ok {
+        let first_msg = if report.issues.len() > 0 { report.issues[0].message.clone() } else { "invalid config" }
+        fail .InvalidConfig { reason: first_msg }
+    }
+
+    let owner_cidrs = build_ip_table(cfg.trust.owner_cidrs)?
+    let internal_cidrs = build_ip_table(cfg.trust.internal_cidrs)?
+    let tunnel_cidrs = build_ip_table(cfg.trust.tunnel_cidrs)?
+    let metrics_cidrs = build_ip_table(cfg.observability.metrics_allowed_cidrs)?
+
+    let routes: Vec<CompiledRoute> = []
+    let exact_hosts: Map<str, trie.RadixMap<Vec<u64>>> = Map.new()
+    let wildcard_map: Map<str, trie.RadixMap<Vec<u64>>> = Map.new()
+
+    for idx in 0..cfg.routes.len() {
+        let rc = cfg.routes[idx]
+        let deny_trie: trie.RadixMap<bool> = trie.RadixMap.new()
+        for d in 0..rc.deny_paths.len() {
+            deny_trie.insert_str(rc.deny_paths[d], true)
+        }
+        routes.push(CompiledRoute { index: idx, config: rc.clone(), deny_trie })
+
+        for h in 0..rc.hosts.len() {
+            let host_lower = to_ascii_lower(strip_host_port(rc.hosts[h]))
+            if host_lower.starts_with("*.") {
+                let suffix = host_lower[1..].clone()
+                insert_route_prefixes(mut wildcard_map, suffix, rc.path_prefixes, idx)
+            } else {
+                insert_route_prefixes(mut exact_hosts, host_lower, rc.path_prefixes, idx)
+            }
+        }
+    }
+
+    let wildcard_hosts: Vec<(str, trie.RadixMap<Vec<u64>>)> = wildcard_map.into_entries()
+
+    CompiledRouter {
+        config: cfg.clone(),
+        routes,
+        exact_hosts,
+        wildcard_hosts,
+        owner_cidrs,
+        internal_cidrs,
+        tunnel_cidrs,
+        metrics_cidrs,
+    }
+}
+
+/// Match `(host, canonical_path, method)` using longest-prefix `trie.RadixMap` lookup.
+pub fn CompiledRouter.match_route(
+    r: CompiledRouter,
+    host: str,
+    canonical_path: str,
+    method: str,
+) -> RouteMatch {
+    let host_clean = to_ascii_lower(strip_host_port(host))
+
+    // 1. Exact host radix trie
+    if r.exact_hosts.get_view(host_clean) is .Some(path_trie) {
+        let m = match_in_path_trie(r.routes, path_trie, canonical_path, method)
+        if !(m is .NotFound) { return m }
+    }
+
+    // 2. Wildcard host radix tries (`*.example.com` -> suffix `.example.com`)
+    for i in 0..r.wildcard_hosts.len() {
+        let (suffix, path_trie) = r.wildcard_hosts[i]
+        if host_clean.ends_with(suffix) && host_clean.len() > suffix.len() {
+            let m = match_in_path_trie(r.routes, path_trie, canonical_path, method)
+            if !(m is .NotFound) { return m }
+        }
+    }
+
+    .NotFound
+}
+
+/// Fast O(1) CIDR check against `metrics_allowed_cidrs` via `trie.IpTable`.
+pub fn CompiledRouter.is_metrics_peer_allowed(r: CompiledRouter, peer_ip: str) -> bool {
+    ip_table_contains_str(r.metrics_cidrs, peer_ip)
+}
+
+/// Fast O(1) CIDR check against `owner_cidrs` via `trie.IpTable`.
+pub fn CompiledRouter.is_owner_peer(r: CompiledRouter, peer_ip: str) -> bool {
+    ip_table_contains_str(r.owner_cidrs, peer_ip)
+}
+
+/// Fast O(1) CIDR check against `internal_cidrs` via `trie.IpTable`.
+pub fn CompiledRouter.is_internal_peer(r: CompiledRouter, peer_ip: str) -> bool {
+    ip_table_contains_str(r.internal_cidrs, peer_ip)
+}
+
+/// Fast O(1) CIDR check against `tunnel_cidrs` via `trie.IpTable`.
+pub fn CompiledRouter.is_tunnel_peer(r: CompiledRouter, peer_ip: str) -> bool {
+    ip_table_contains_str(r.tunnel_cidrs, peer_ip)
+}
+
+/// Explain exactly how `veriprox` routes and gates a hypothetical request (agent UX).
+pub fn CompiledRouter.explain(
+    r: CompiledRouter,
+    host: str,
+    raw_target: str,
+    method: str,
+    peer_ip: str,
+    sni: Option<str>,
+    via_tunnel: bool,
+    verified_access_sub: Option<str>,
+) -> RouteExplanation {
+    let canon = match try canonicalize_target(raw_target) {
+        .Ok(c) => c
+        .Err(e) => {
+            return RouteExplanation {
+                matched: false,
+                route_id: .None,
+                canonical_path: .None,
+                gate_type: .None,
+                decision: "reject_evasion",
+                reason: "canonicalizer rejected target: $e",
+                status_code: 400,
+                upstream_endpoints: [],
+                waf_enabled: false,
+                swarm_enabled: false,
+            }
+        }
+    }
+
+    match r.match_route(host, canon.path, method) {
+        .NotFound => RouteExplanation {
+            matched: false,
+            route_id: .None,
+            canonical_path: .Some(canon.path.clone()),
+            gate_type: .None,
+            decision: "not_found",
+            reason: "no route matched host \"$host\" and path \"${canon.path}\"",
+            status_code: 404,
+            upstream_endpoints: [],
+            waf_enabled: false,
+            swarm_enabled: false,
+        }
+        .DeniedPath(idx) => {
+            let rc = r.routes[idx].config
+            RouteExplanation {
+                matched: true,
+                route_id: .Some(rc.id.clone()),
+                canonical_path: .Some(canon.path.clone()),
+                gate_type: .Some(rc.gate.r#type.clone()),
+                decision: "deny_path",
+                reason: "path matched route deny_paths radix table",
+                status_code: 403,
+                upstream_endpoints: [],
+                waf_enabled: route_waf_enabled(r.config, rc),
+                swarm_enabled: route_swarm_enabled(rc),
+            }
+        }
+        .MethodNotAllowed(idx) => {
+            let rc = r.routes[idx].config
+            RouteExplanation {
+                matched: true,
+                route_id: .Some(rc.id.clone()),
+                canonical_path: .Some(canon.path.clone()),
+                gate_type: .Some(rc.gate.r#type.clone()),
+                decision: "method_not_allowed",
+                reason: "method \"$method\" is not in route allowlist",
+                status_code: 405,
+                upstream_endpoints: [],
+                waf_enabled: route_waf_enabled(r.config, rc),
+                swarm_enabled: route_swarm_enabled(rc),
+            }
+        }
+        .Matched(idx) => {
+            let rc = r.routes[idx].config
+            let gate_res = evaluate_security_gate(
+                r,
+                rc,
+                host,
+                peer_ip,
+                sni,
+                via_tunnel,
+                verified_access_sub,
+            )
+            let endpoints = match rc.upstream {
+                .Some(up) => up.endpoints.clone()
+                .None => []
+            }
+            match gate_res {
+                .Allow => RouteExplanation {
+                    matched: true,
+                    route_id: .Some(rc.id.clone()),
+                    canonical_path: .Some(canon.path.clone()),
+                    gate_type: .Some(rc.gate.r#type.clone()),
+                    decision: if rc.redirect.is_some() { "redirect" } else { "allow_forward" },
+                    reason: "passed canonicalizer, radix router, Host==SNI, and zero-trust gate",
+                    status_code: match rc.redirect { .Some(rd) => rd.status, .None => 200 },
+                    upstream_endpoints: endpoints,
+                    waf_enabled: route_waf_enabled(r.config, rc),
+                    swarm_enabled: route_swarm_enabled(rc),
+                }
+                .Deny { status, reason } => RouteExplanation {
+                    matched: true,
+                    route_id: .Some(rc.id.clone()),
+                    canonical_path: .Some(canon.path.clone()),
+                    gate_type: .Some(rc.gate.r#type.clone()),
+                    decision: "deny_gate",
+                    reason,
+                    status_code: status,
+                    upstream_endpoints: endpoints,
+                    waf_enabled: route_waf_enabled(r.config, rc),
+                    swarm_enabled: route_swarm_enabled(rc),
+                }
+            }
+        }
+    }
+}
+
+pub fn route_waf_enabled(cfg: ProxyConfig, rc: RouteConfig) -> bool {
+    match rc.waf {
+        .Some(rw) => rw.enabled
+        .None => cfg.waf.enabled
+    }
+}
+
+pub fn route_swarm_enabled(rc: RouteConfig) -> bool {
+    match rc.swarm {
+        .Some(sw) => sw.enabled
+        .None => false
+    }
+}
+
+priv fn ip_table_contains_str(tbl: trie.IpTable<bool>, peer_ip: str) -> bool {
+    let ip = match try std.sys.IpAddr.parse(peer_ip.trim()) {
+        .Ok(addr) => addr
+        .Err(_) => return false
+    }
+    tbl.longest_prefix_view(ip).is_some()
+}
+
+priv fn build_ip_table(cidrs: Vec<str>) -> trie.IpTable<bool> fails { RouterCompileError } {
+    let tbl: trie.IpTable<bool> = trie.IpTable.new()
+    for i in 0..cidrs.len() {
+        let net = trie.IpNet.parse(cidrs[i]) catch {
+            _ => fail .InvalidCidr { cidr: cidrs[i].clone() }
+        }
+        tbl.insert(net, true)
+    }
+    tbl
+}
+
+priv fn insert_route_prefixes(
+    mut host_map: Map<str, trie.RadixMap<Vec<u64>>>,
+    host_key: str,
+    prefixes: Vec<str>,
+    route_idx: u64,
+) {
+    let existing = host_map.remove(host_key)
+    let path_trie: trie.RadixMap<Vec<u64>> = match move existing {
+        .Some(t) => t
+        .None => trie.RadixMap.new()
+    }
+    for i in 0..prefixes.len() {
+        let p = prefixes[i]
+        let prev = path_trie.remove_str(p)
+        let list: Vec<u64> = match move prev {
+            .Some(v) => v
+            .None => []
+        }
+        list.push(route_idx)
+        path_trie.insert_str(p, move list)
+    }
+    host_map.insert(host_key.clone(), move path_trie)
+}
+
+priv fn match_in_path_trie(
+    routes: Vec<CompiledRoute>,
+    path_trie: trie.RadixMap<Vec<u64>>,
+    canonical_path: str,
+    method: str,
+) -> RouteMatch {
+    // Walk matching prefixes from longest down; check segment boundary (`/` or exact match)
+    let best_len: u64 = 0
+    let best_idx: Option<u64> = .None
+    let matched_any: bool = false
+
+    path_trie.for_each_prefixes_of(canonical_path) { plen, idxs =>
+        if is_prefix_boundary(canonical_path, plen) {
+            if !matched_any || plen > best_len {
+                if idxs.len() > 0 {
+                    best_len = plen
+                    best_idx = .Some(idxs[0])
+                    matched_any = true
+                }
+            }
+        }
+    }
+
+    let idx = match best_idx {
+        .Some(i) => i
+        .None => return .NotFound
+    }
+    let cr = routes[idx]
+
+    // Check `deny_paths` radix trie with segment boundary enforcement
+    let denied: bool = false
+    cr.deny_trie.for_each_prefixes_of(canonical_path) { dlen, _ =>
+        if is_prefix_boundary(canonical_path, dlen) {
+            denied = true
+        }
+    }
+    if denied { return .DeniedPath(idx) }
+
+    // Check method allowlist (empty allowlist permits all standard methods)
+    if !cr.config.methods.is_empty() {
+        let method_ok: bool = false
+        for i in 0..cr.config.methods.len() {
+            if eq_ascii_icase(cr.config.methods[i], method) {
+                method_ok = true
+                break
+            }
+        }
+        if !method_ok { return .MethodNotAllowed(idx) }
+    }
+
+    .Matched(idx)
+}
+
+priv fn is_prefix_boundary(path: str, prefix_len: u64) -> bool {
+    if prefix_len == 0 || prefix_len > path.len() { return false }
+    if prefix_len == 1 && path.byte(0) == '/' { return true }
+    if prefix_len == path.len() { return true }
+    if path.byte(prefix_len - 1) == '/' { return true }
+    path.byte(prefix_len) == '/'
+}

@@ -1,0 +1,175 @@
+namespace veriprox.server
+
+/// Response payload for `GET /health`.
+@derive(std.Json, Eq, Show)
+pub struct AdminHealth {
+    pub status: str
+    pub version: str
+    pub generation: u64
+    pub routes_count: u64
+    pub waf_enabled: bool
+}
+
+/// Response payload for `POST /load` and `PATCH /config`.
+@derive(std.Json, Eq, Show)
+pub struct AdminReloadResult {
+    pub reloaded: bool
+    pub generation: u64
+    pub routes_count: u64
+}
+
+/// Partial runtime patch applied atomically by `PATCH /config` (ideal for AI agents
+/// tuning WAF thresholds or logging live without rewriting the entire config).
+@derive(std.Json, Eq, Show)
+pub struct AdminConfigPatch {
+    pub waf_enabled: Option<bool> = .None
+    pub waf_default_action: Option<str> = .None
+    pub waf_throttle_threshold: Option<u32> = .None
+    pub waf_block_threshold: Option<u32> = .None
+    pub waf_abort_threshold: Option<u32> = .None
+    pub emit_access_logs: Option<bool> = .None
+}
+
+/// Request payload for `POST /explain` (agent-ready offline route/gate simulator).
+@derive(std.Json, Eq, Show)
+pub struct ExplainRequest {
+    pub host: str
+    pub target: str
+    pub method: str = "GET"
+    pub peer_ip: str = "127.0.0.1"
+    pub sni: Option<str> = .None
+    pub via_tunnel: bool = false
+    pub verified_access_sub: Option<str> = .None
+}
+
+/// Typed Admin API error mapped automatically to HTTP status codes via `impl http.Status`.
+@derive(Eq, Show)
+pub enum AdminError {
+    InvalidConfig { detail: str }
+}
+
+impl http.Status for AdminError {
+    fn status(e: Self) -> u16 {
+        match e {
+            AdminError.InvalidConfig { .. } => 422u16
+        }
+    }
+}
+
+/// **Blood Idiom: `@derive(http.Api)` typed Admin API service!**
+///
+/// From this single service declaration, Blood generates:
+/// - `AdminApi.Http.App`: complete HTTP router, JSON encoder/decoder, and `http.Status` error mapper
+/// - `AdminApi.Http.Client`: typed client tested with zero sockets via `http.Call.Loopback`!
+@derive(http.Api)
+pub service AdminApi {
+    @http.get(path: "/health")
+    fn health() -> AdminHealth
+
+    @http.get(path: "/config")
+    fn get_config() -> veriprox.core.ProxyConfig
+
+    @http.post(path: "/load")
+    @http.body(cfg)
+    fn load_config(cfg: veriprox.core.ProxyConfig) -> AdminReloadResult fails { AdminError }
+
+    @http.patch(path: "/config")
+    @http.body(patch)
+    fn patch_config(patch: AdminConfigPatch) -> AdminReloadResult fails { AdminError }
+
+    @http.post(path: "/explain")
+    @http.body(req)
+    fn explain_route(req: ExplainRequest) -> veriprox.core.RouteExplanation
+
+    @http.get(path: "/waf/traces")
+    fn waf_traces() -> Vec<veriprox.core.WafDecisionTrace>
+
+    @http.get(path: "/swarm/status")
+    fn swarm_status() -> veriprox.core.SwarmStatusSnapshot
+}
+
+/// Live stateful layer backing `AdminApi` over the shared atomic `RuntimeState`.
+pub layer AdminApi.Live(
+    move rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+): AdminApi {
+    fn health() -> AdminHealth {
+        std.sync.Shared.with_mutex(rt) { st =>
+            AdminHealth {
+                status: "ok",
+                version: veriprox.core.version(),
+                generation: st.generation,
+                routes_count: st.router.routes.len(),
+                waf_enabled: st.router.config.waf.enabled,
+            }
+        }
+    }
+
+    fn get_config() -> veriprox.core.ProxyConfig {
+        std.sync.Shared.with_mutex(rt) { st =>
+            st.router.config.clone()
+        }
+    }
+
+    fn load_config(cfg: veriprox.core.ProxyConfig) -> AdminReloadResult fails { AdminError } {
+        let res = std.sync.Shared.with_mutex(rt) { mut st =>
+            st.reload(cfg)
+        }
+        match res {
+            .Ok(gen) => {
+                let rc = std.sync.Shared.with_mutex(rt) { st => st.router.routes.len() }
+                AdminReloadResult { reloaded: true, generation: gen, routes_count: rc }
+            }
+            .Err(report) => {
+                fail AdminError.InvalidConfig { detail: std.json.encode(report) }
+            }
+        }
+    }
+
+    fn patch_config(patch: AdminConfigPatch) -> AdminReloadResult fails { AdminError } {
+        let res = std.sync.Shared.with_mutex(rt) { mut st =>
+            let candidate = st.router.config.clone()
+            if patch.waf_enabled is .Some(v) { candidate.waf.enabled = v }
+            if patch.waf_default_action is .Some(v) { candidate.waf.default_action = v.clone() }
+            if patch.waf_throttle_threshold is .Some(v) { candidate.waf.throttle_threshold = v }
+            if patch.waf_block_threshold is .Some(v) { candidate.waf.block_threshold = v }
+            if patch.waf_abort_threshold is .Some(v) { candidate.waf.abort_threshold = v }
+            if patch.emit_access_logs is .Some(v) { candidate.observability.emit_access_logs = v }
+            st.reload(candidate)
+        }
+        match res {
+            .Ok(gen) => {
+                let rc = std.sync.Shared.with_mutex(rt) { st => st.router.routes.len() }
+                AdminReloadResult { reloaded: true, generation: gen, routes_count: rc }
+            }
+            .Err(report) => {
+                fail AdminError.InvalidConfig { detail: std.json.encode(report) }
+            }
+        }
+    }
+
+    fn explain_route(req: ExplainRequest) -> veriprox.core.RouteExplanation {
+        std.sync.Shared.with_mutex(rt) { st =>
+            st.router.explain(
+                req.host,
+                req.target,
+                req.method,
+                req.peer_ip,
+                req.sni,
+                req.via_tunnel,
+                req.verified_access_sub,
+            )
+        }
+    }
+
+    fn waf_traces() -> Vec<veriprox.core.WafDecisionTrace> {
+        std.sync.Shared.with_mutex(rt) { st =>
+            st.waf_state.traces.clone()
+        }
+    }
+
+    fn swarm_status() -> veriprox.core.SwarmStatusSnapshot {
+        std.sync.Shared.with_mutex(rt) { st =>
+            st.swarm.snapshot()
+        }
+    }
+}
