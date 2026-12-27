@@ -104,12 +104,36 @@ priv fn dispatch_admin(
         }
         try AdminApi.load_config(cfg)
     } else if method == "PATCH" && path == "/config" {
-        let patch = std.json.decode<AdminConfigPatch>(body) catch { std.json.Bad { .. } => {
-            m.reloaded(false, 0)
-            json_reply(to, mut state, 400, bad)
-            return
-        } }
-        try AdminApi.patch_config(patch)
+        if (try std.json.decode<AdminConfigPatch>(body)) is .Ok(patch) {
+            try AdminApi.patch_config(patch)
+        } else {
+            // Validate material outside the lock, then compare the generation
+            // so a controller snapshot cannot be silently overwritten.
+            let (base, previous) = std.sync.Shared.with_mutex(rt) { st => (st.router.config.clone(), st.generation) }
+            let .Some(candidate) = merge_candidate(base, body) else {
+                m.reloaded(false, 0)
+                json_reply(to, mut state, 422, r#"{"error":"invalid_merge_patch"}"#)
+                return
+            }
+            if !veriprox.core.validate_config(candidate).ok || !check_origin_identities(candidate) {
+                m.reloaded(false, 0)
+                json_reply(to, mut state, 422, r#"{"error":"invalid_candidate"}"#)
+                return
+            }
+            let committed: Option<Result<u64, veriprox.core.ValidationReport>> = std.sync.Shared.with_mutex(rt) { mut st =>
+                if st.generation != previous { return .None }
+                .Some(st.reload(candidate))
+            }
+            let .Some(res) = committed else {
+                m.reloaded(false, 0)
+                json_reply(to, mut state, 409, r#"{"error":"generation_changed"}"#)
+                return
+            }
+            match res {
+                .Ok(generation) => .Ok(AdminReloadResult { reloaded: true, generation, routes_count: candidate.routes.len() })
+                .Err(report) => .Err(AdminError.InvalidConfig { detail: std.json.encode(report) })
+            }
+        }
     } else {
         to.respond(mut state, 404, [], b"not found\n")
         return

@@ -87,6 +87,18 @@ priv fn validate_listener(addr: Option<str>, path: str, mut out: Vec<ValidationI
 
 priv fn validate_runtime_settings(cfg: ProxyConfig, mut out: Vec<ValidationIssue>) {
     let ls = cfg.listeners
+    if ls.http.is_none() && ls.https.is_none() {
+        issue(mut out, "$.listeners", "missing_proxy_listener", "Enable at least one HTTP or HTTPS listener")
+    }
+    if cfg.acme is .Some(plan) {
+        if plan.provider != "cloudflare_dns01" || !plan.directory_url.starts_with("https://") || plan.domains.is_empty() {
+            issue(mut out, "$.acme", "invalid_acme_plan", "Expect a Cloudflare DNS-01 plan, an HTTPS directory and domains")
+        }
+        for name in plan.domains {
+            let domain = if name.starts_with("*.") { name[2..].clone() } else { name.clone() }
+            if !valid_dns_name(domain) { issue(mut out, "$.acme.domains", "invalid_domain", "Invalid certificate name") }
+        }
+    }
     validate_listener(ls.http, "$.listeners.http", mut out)
     validate_listener(ls.admin, "$.listeners.admin", mut out)
     validate_listener(ls.metrics, "$.listeners.metrics", mut out)

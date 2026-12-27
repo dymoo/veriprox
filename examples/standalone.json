@@ -23,7 +23,7 @@
   },
   "trust": {
     "owner_cidrs": ["127.0.0.1/32", "::1/128", "192.0.2.0/24"],
-    "internal_cidrs": ["127.0.0.1/32", "::1/128", "10.0.0.0/8", "192.0.2.0/24"],
+    "internal_cidrs": ["127.0.0.1/32", "::1/128", "192.0.2.0/24"],
     "tunnel_cidrs": ["127.0.0.1/32", "::1/128"],
     "never_public_hosts": [
       "admin.",
@@ -67,7 +67,7 @@
     "max_inspect_bytes": 65536
   },
   "observability": {
-    "metrics_allowed_cidrs": ["127.0.0.1/32", "::1/128", "10.0.0.0/8"],
+    "metrics_allowed_cidrs": ["127.0.0.1/32", "::1/128"],
     "emit_access_logs": true,
     "drop_healthcheck_2xx_paths": ["/healthz", "/readyz", "/health"],
     "graceful_shutdown_secs": 15

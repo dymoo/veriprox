@@ -170,7 +170,7 @@ test "zero-socket proxy E2E: header scrubbing, log redaction, healthcheck suppre
         let (m_ok, m_om, m_deny) = std.sync.Shared.with_mutex(rt) { st =>
             (
                 render_metrics_response(st.router, m, "127.0.0.1", false),
-                render_metrics_response(st.router, m, "10.42.0.5", true),
+                render_metrics_response(st.router, m, "::1", true),
                 render_metrics_response(st.router, m, "203.0.113.99", false),
             )
         }

@@ -71,7 +71,7 @@ priv fn push_size(mut out: std.bytes.Bytes, n: u64) {
 
 pub fn Destination.head(
     to: Destination, mut state: ReplyState, status: u16, fields: [veriprox.core.HeaderPair],
-    length: Option<u64>, upgrade: bool,
+    length: Option<u64>, upgrade: bool, initial: [u8],
 ) needs { veriprox.io.Native } fails { veriprox.io.Error } {
     if state.started { fail .Write }
     state.started = true
@@ -96,6 +96,7 @@ pub fn Destination.head(
                 tx.push_str(if state.keep { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" })
             }
             tx.push_str("\r\n")
+            if !state.no_body { tx.push_bytes(initial) }
             s.write(tx.view_of(), state.timeout_ms)?
         }
         .Framed { key, sink } => {
@@ -105,6 +106,7 @@ pub fn Destination.head(
                 headers.push(veriprox.core.HeaderPair { name: "content-length", value: "$n" })
             }
             queue_reply(sink, key, .Head { status, fields: headers })?
+            if !state.no_body && initial.len() > 0 { queue_reply(sink, key, .Data(initial.to_vec()))? }
         }
     }
 }
@@ -146,8 +148,7 @@ pub fn Destination.abort(to: Destination) {
 pub fn Destination.respond(
     to: Destination, mut state: ReplyState, status: u16, fields: [veriprox.core.HeaderPair], body: [u8],
 ) needs { veriprox.io.Native } {
-    let sent = (try to.head(mut state, status, fields, .Some(body.len()), false)).is_ok()
-        && (try to.data(state, body)).is_ok()
+    let sent = (try to.head(mut state, status, fields, .Some(body.len()), false, body)).is_ok()
         && (try to.finish(state)).is_ok()
     if !sent {
         state.keep = false

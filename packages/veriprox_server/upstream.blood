@@ -101,6 +101,8 @@ pub linear struct StickyUpstreamConn {
     priv route: str
     priv generation: u64
     priv stream: Option<veriprox.io.Stream>
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv tx: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 pub fn StickyUpstreamConn.empty() -> StickyUpstreamConn {
@@ -219,9 +221,9 @@ priv fn read_bearer(up: veriprox.core.UpstreamConfig) -> std.Redacted<str>
 
 priv fn origin_head(
     up: veriprox.core.UpstreamConfig, req: veriprox.core.IncomingRequest, permit: veriprox.core.ForwardPermit,
-    websocket: bool, https: bool, credential: std.Redacted<str>,
-) -> std.bytes.Bytes {
-    let tx = std.bytes.Bytes.with_capacity(1024)
+    websocket: bool, https: bool, credential: std.Redacted<str>, mut tx: std.bytes.Bytes,
+) {
+    tx.clear()
     let target = veriprox.core.wire_target(permit.canonical_path(), permit.raw_query())
     tx.push_str("${permit.method()} $target HTTP/1.1\r\n")
     push_header(mut tx, "Host", origin_host(up, req.host))
@@ -249,7 +251,6 @@ priv fn origin_head(
     if websocket { tx.push_str("Connection: Upgrade\r\nUpgrade: websocket\r\n") }
     else if !up.keepalive { tx.push_str("Connection: close\r\n") }
     tx.push_str("\r\n")
-    tx
 }
 
 priv struct OriginHead {
@@ -410,27 +411,35 @@ pub fn StickyUpstreamConn.forward(
     let websocket = protocol == "http1" && websocket_request(req)
     let https = req.sni.is_some() || req.tls_hello.is_some() || protocol != "http1"
     let credential = read_bearer(up)?
-    let head_buf = origin_head(up, req, permit, websocket, https, credential)
+    origin_head(up, req, permit, websocket, https, credential, mut pool.tx)
     let origin = pool.checkout(endpoint, permit.route_id().to_owned(), snap.generation, up)?
     errdefer origin.close()
     // No implicit retry once a request may have reached the origin.
-    origin.write(head_buf, up.response_header_timeout_ms)?
+    origin.write(pool.tx, up.response_header_timeout_ms)?
     if !req.body.is_empty() { origin.write(req.body.view_of(), up.response_header_timeout_ms)? }
-    let rx = std.bytes.Bytes.with_capacity(16384)
-    let head = read_origin_head(origin, mut rx, up.response_header_timeout_ms)?
+    pool.rx.clear()
+    let head = read_origin_head(origin, mut pool.rx, up.response_header_timeout_ms)?
     if head.status == 101 && (!websocket || !head.upgraded) { fail .Read }
     let extra = permit.response_headers().to_vec()
     let alt = if https && protocol != "http3" { compute_alt_svc(snap.router.config.listeners.https) } else { Option<str>.None }
     let fields = merge_response_headers(head.fields, extra, alt)
-    to.head(mut state, head.status, fields, head.length, head.upgraded)?
+    // Coalesce only an already-buffered complete fixed-length body. A
+    // streaming response never waits for a later read to flush headers.
+    let complete = !state.no_body && head.status >= 200 && head.status != 204 && head.status != 304
+        && head.length == .Some(pool.rx.len())
+    if complete {
+        to.head(mut state, head.status, fields, head.length, false, pool.rx.view_of())?
+    } else {
+        to.head(mut state, head.status, fields, head.length, head.upgraded, [])?
+    }
     let idle_ms = snap.router.config.limits.idle_timeout_ms
     let result = OriginResult { status: head.status, cost: head.cost, expiry: origin.peer_expiry() }
     if head.upgraded {
-        to.bridge(origin, client_tail, rx.view_of(), idle_ms, traffic)?
+        to.bridge(origin, client_tail, pool.rx.view_of(), idle_ms, traffic)?
         origin.close()
         return result
     }
-    let clean = pump_body(origin, mut rx, head, to, state, idle_ms)?
+    let clean = if complete { head.persistent } else { pump_body(origin, mut pool.rx, head, to, state, idle_ms)? }
     to.finish(state)?
     if up.keepalive && clean {
         let old = std.mem.replace(mut pool.stream, .Some(move origin))

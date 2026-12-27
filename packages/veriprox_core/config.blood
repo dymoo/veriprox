@@ -58,7 +58,7 @@ pub struct LimitsConfig {
 @std.Json(deny_unknown_fields)
 pub struct TrustConfig {
     pub owner_cidrs: Vec<str> = ["127.0.0.1/32", "::1/128"]
-    pub internal_cidrs: Vec<str> = ["127.0.0.1/32", "::1/128", "10.0.0.0/8"]
+    pub internal_cidrs: Vec<str> = ["127.0.0.1/32", "::1/128"]
     pub tunnel_cidrs: Vec<str> = ["127.0.0.1/32", "::1/128"]
     pub never_public_hosts: Vec<str> = [
         "admin.",
@@ -117,7 +117,7 @@ pub struct WafGlobalConfig {
 @derive(std.Json, Eq, Show)
 @std.Json(deny_unknown_fields)
 pub struct ObservabilityConfig {
-    pub metrics_allowed_cidrs: Vec<str> = ["127.0.0.1/32", "::1/128", "10.0.0.0/8"]
+    pub metrics_allowed_cidrs: Vec<str> = ["127.0.0.1/32", "::1/128"]
     pub emit_access_logs: bool = true
     pub drop_healthcheck_2xx_paths: Vec<str> = ["/healthz", "/readyz", "/health"]
     pub graceful_shutdown_secs: u64 = 15

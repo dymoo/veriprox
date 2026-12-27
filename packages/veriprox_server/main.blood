@@ -6,8 +6,14 @@ pub struct CliArgs {
     @cli.Command(short: "c", help: "Path to canonical JSON ProxyConfig", default: "")
     pub config: str
 
+    @cli.Command(help: "Print the release version and exit")
+    pub version: bool = false
+
     @cli.Command(help: "Validate config JSON and print machine-readable ValidationReport")
     pub validate: bool
+
+    @cli.Command(help: "Inspect the external DNS-01 certificate plan without issuing anything")
+    pub acme_plan: bool = false
 
     @cli.Command(help: "Print JSON Schema (Draft 2020-12) for ProxyConfig")
     pub schema: bool
@@ -49,11 +55,26 @@ pub struct CliArgs {
     pub serve: bool
 }
 
+@derive(std.Json)
+priv struct AcmePlan {
+    priv provider: str
+    priv directory_url: str
+    priv domains: Vec<str>
+    priv dns_token_env: str
+    priv mode: str = "external"
+    priv cert_pem_path: Option<str>
+    priv key_pem_path: Option<str>
+}
+
 /// Dispatch CLI flags using pure `std.sys.Fs` / `std.sys.Stdio` services
 /// (tested deterministically with `provide { std.sys.MemFs, std.sys.Stdio.Capture }`!).
 pub fn run_cli_command(args: CliArgs) -> u8
     needs { std.sys.Fs, std.sys.Stdio }
 {
+    if args.version {
+        let _ = try std.sys.Stdio.write_out("veriprox ${veriprox.core.version()}\n")
+        return 0
+    }
     if args.schema {
         let _ = try std.sys.Stdio.write_out("${veriprox.core.config_json_schema()}\n")
         return 0
@@ -77,7 +98,7 @@ pub fn run_cli_command(args: CliArgs) -> u8
 
     let raw = std.sys.Fs.read_text(args.config) catch {
         std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"read_config_failed\",\"path\":\"$path\"}")
+            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"read_config_failed\",\"path\":${std.json.encode(path)}}")
             return 1
         }
         std.Malformed { .. } => {
@@ -88,7 +109,7 @@ pub fn run_cli_command(args: CliArgs) -> u8
 
     let cfg = veriprox.core.parse_config_json(raw) catch {
         e => {
-            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"invalid_json\",\"detail\":\"$e\"}")
+            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"invalid_json\",\"offset\":${e.offset()}}")
             return 1
         }
     }
@@ -99,6 +120,20 @@ pub fn run_cli_command(args: CliArgs) -> u8
         return if report.ok { 0 } else { 1 }
     }
 
+    if args.acme_plan {
+        let .Some(plan) = cfg.acme else {
+            std.sys.Stdio.eprintln(r#"{"ok":false,"error":"no_acme_plan"}"#)
+            return 1
+        }
+        let tls = cfg.listeners.https ?? veriprox.core.HttpsConfig {}
+        let result = AcmePlan {
+            provider: plan.provider.clone(), directory_url: plan.directory_url.clone(),
+            domains: plan.domains.clone(), dns_token_env: plan.dns_token_env.clone(),
+            cert_pem_path: tls.cert_pem_path.clone(), key_pem_path: tls.key_pem_path.clone(),
+        }
+        let _ = try std.sys.Stdio.write_out("${std.json.encode(result)}\n")
+        return 0
+    }
     if !args.cloudflared_config.is_empty() {
         let text = veriprox.tunnel.connector_config(cfg, args.cloudflared_config) catch { e => {
             std.sys.Stdio.eprintln("unable to generate connector configuration: $e")
@@ -111,7 +146,7 @@ pub fn run_cli_command(args: CliArgs) -> u8
     if !args.explain_host.is_empty() {
         let router = veriprox.core.CompiledRouter.compile(cfg) catch {
             e => {
-                std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"compile_failed\",\"detail\":\"$e\"}")
+                std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"compile_failed\",\"detail\":${std.json.encode("$e")}}")
                 return 1
             }
         }
@@ -137,15 +172,39 @@ pub fn run_cli_command(args: CliArgs) -> u8
     0
 }
 
+/// Preserve the archived three-argument --explain form alongside named flags.
+priv fn normalize_args(input: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = []
+    let i: u64 = 0
+    while i < input.len() {
+        if input[i] == "--explain" && i + 3 < input.len() {
+            args.push("--explain-method")
+            args.push(input[i + 1].clone())
+            args.push("--explain-host")
+            args.push(input[i + 2].clone())
+            args.push("--explain-path")
+            args.push(input[i + 3].clone())
+            i += 4
+        } else {
+            args.push(input[i].clone())
+            i += 1
+        }
+    }
+    args
+}
+
 /// Binary entry point (`veriprox.server.main`).
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, veriprox.io.Native, quic.Native, veriprox.io.ClusterHttp.Live } {
-        let args = cli.parse<CliArgs>(std.os.args()) catch {
+        let args = cli.parse<CliArgs>(normalize_args(std.os.args())) catch {
             u => return cli.report(u)
         }
 
         if args.config.is_empty() { args.config = std.sys.Env.var("VERIPROX_CONFIG") ?? "" }
-        if !args.serve && (!args.k8s || args.validate || args.schema || args.k8s_crds) {
+        if (std.sys.Env.var("VERIPROX_K8S") ?? "") == "true" { args.k8s = true }
+        if args.validate || args.schema || args.acme_plan || args.version || args.k8s_crds || !args.explain_host.is_empty()
+            || !args.cloudflared_config.is_empty() || (!args.serve && !args.k8s)
+        {
             return run_cli_command(args)
         }
 
@@ -166,7 +225,7 @@ pub fn main() -> u8 {
         }
         let cfg = veriprox.core.parse_config_json(raw) catch {
             e => {
-                std.sys.Stdio.eprintln("veriprox: invalid JSON config: $e")
+                std.sys.Stdio.eprintln("veriprox: invalid JSON config at byte ${e.offset()}")
                 return 1
             }
         }

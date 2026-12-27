@@ -55,6 +55,10 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.server.calls.append((self.path, self.headers, body))
         if self.path == "/probe":
             self.respond(b"ok", self.server.probe_status)
+        elif self.path in ("/pair-a", "/pair-b"):
+            mine, other = (self.server.waiting, self.server.release) if self.path == "/pair-a" else (self.server.release, self.server.waiting)
+            mine.set()
+            self.respond(self.path.encode(), 200 if other.wait(3) else 503)
         elif self.path == "/hold":
             self.server.waiting.set()
             self.server.release.wait(5)
@@ -358,6 +362,44 @@ class Live(unittest.TestCase):
                         sock.sendall(b"\x81\x82" + mask + bytes(b ^ m for b, m in zip(b"ok", mask)))
                         self.assertEqual(f.read(4), b"\x81\x02ok")
 
+    def test_worker_limit_and_startup_failure(self):
+        with origin("app") as a:
+            cfg = configuration(a.server_port)
+            cfg["limits"]["max_connections"] = 2
+            with running(cfg), contextlib.closing(connect(cfg)) as first, contextlib.closing(connect(cfg)) as second:
+                self.assertEqual(exchange(first)[0], 200)
+                self.assertEqual(exchange(second)[0], 200)
+                with self.assertRaises((OSError, http.client.RemoteDisconnected)):
+                    request(cfg)
+                self.assertEqual(admin(cfg)[0], 200)
+                first.close()
+                eventually(lambda: b"veriprox_active_connections 1\n" in request(cfg, "metrics", path="/metrics")[1])
+                self.assertEqual(request(cfg)[0], 200)
+                with tempfile.TemporaryDirectory() as d:
+                    path = Path(d, "config.json")
+                    conflict = configuration(a.server_port)
+                    conflict["listeners"]["metrics"] = cfg["listeners"]["metrics"]
+                    path.write_text(json.dumps(conflict))
+                    result = subprocess.run([BINARY, "--config", path, "--serve"], capture_output=True, timeout=4)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn(b'"event":"listening"', result.stderr)
+
+    def test_nested_merge_patch(self):
+        with origin("app") as a:
+            cfg = configuration(a.server_port)
+            with running(cfg):
+                patch = {"waf": {"throttle_threshold": 27}, "observability": {"emit_access_logs": False}}
+                self.assertEqual(admin(cfg, "/config", patch, "PATCH")[0], 200)
+                live = admin(cfg, "/config")[1]
+                self.assertEqual(live["waf"]["throttle_threshold"], 27)
+                self.assertFalse(live["observability"]["emit_access_logs"])
+                self.assertEqual(admin(cfg, "/config", {"waf": {"throttle_threshold": None}}, "PATCH")[0], 200)
+                self.assertEqual(admin(cfg, "/config")[1]["waf"]["throttle_threshold"], 40)
+                self.assertEqual(admin(cfg, "/config", {"waf": {"typo": True}}, "PATCH")[0], 422)
+                self.assertEqual(admin(cfg)[1]["generation"], 3)
+                self.assertEqual(admin(cfg, "/config", {"routes": []}, "PATCH")[0], 200)
+                self.assertEqual(request(cfg)[0], 404)
+
     def test_loki_redaction_and_runtime_toggle(self):
         with origin("app") as a, origin("sink") as sink:
             cfg = configuration(a.server_port)
@@ -479,6 +521,14 @@ class Live(unittest.TestCase):
                                         "-w", ":%{http_version}:%{num_connects};", base + "/one", base + "/two"],
                                        capture_output=True, check=True)
                 self.assertEqual(reuse.stdout.decode(), f"app:{version}:1;app:{version}:0;")
+                parallel = subprocess.run([curl, "-ksS", flag, "--max-time", "6", "--noproxy", "*",
+                                           "--parallel", "--parallel-max-host", "1",
+                                           "--resolve", f"{HOST}:{port}:127.0.0.1",
+                                           "-w", ":%{http_version}:%{conn_id}:%{response_code};",
+                                           base + "/pair-a", base + "/pair-b"], capture_output=True, check=True)
+                self.assertEqual(parallel.stdout.count(f":{version}:0:200;".encode()), 2, parallel.stdout)
+                self.assertEqual(parallel.stdout.count(b"/pair-a"), 1)
+                self.assertEqual(parallel.stdout.count(b"/pair-b"), 1)
                 self.assertEqual(get("/", host="localhost")[0], 421)
                 self.assertEqual(get("/echo", b"v" * 131072), (200, b"v" * 131072))
                 status, received = get("/media/")

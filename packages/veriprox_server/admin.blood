@@ -174,3 +174,38 @@ pub layer AdminApi.Live(
         }
     }
 }
+
+/// RFC 7396. Objects merge recursively, null removes the member, and an
+/// array replaces the entire previous array. Bound work independently of
+/// the JSON reader's stack limit.
+priv fn merge_value(base: std.json.Value, patch: std.json.Value, depth: u64) -> Option<std.json.Value> {
+    if depth > 24 { return .None }
+    let .Object { keys, values } = patch else { return .Some(patch.clone()) }
+    let builder = std.json.object()
+    let replaced: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if !replaced.insert(key.clone()) { return .None }
+        let part = values.get(i)
+        if part is .Null { continue }
+        let old = base.get(key) ?? std.json.Value.Null
+        let value = merge_value(old, part, depth + 1) ?? return .None
+        builder.push(key, value)
+    }
+    if base is .Object { keys: old_keys, values: old_values } {
+        for j in 0..old_keys.len() {
+            if !replaced.contains(old_keys.get(j)) {
+                builder.push(old_keys.get(j), old_values.get(j))
+            }
+        }
+    }
+    .Some(builder.finish())
+}
+
+priv fn merge_candidate(base: veriprox.core.ProxyConfig, body: str) -> Option<veriprox.core.ProxyConfig> {
+    let .Ok(patch) = (try std.json.decode<std.json.Value>(body)) else { return .None }
+    if !(patch is .Object { .. }) { return .None }
+    let .Ok(source) = (try std.json.decode<std.json.Value>(std.json.encode(base))) else { return .None }
+    let next = merge_value(source, patch, 0) ?? return .None
+    (try veriprox.core.parse_config_json(std.json.encode(next))).ok()
+}

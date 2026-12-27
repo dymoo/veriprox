@@ -23,6 +23,10 @@ def main():
     sample = ROOT / "examples/standalone.json"
     jsonschema.validate(json.loads(sample.read_text()), schema)
     assert json.loads(run(BIN, "--validate", "--config", sample))["ok"]
+    assert json.loads(run(BIN, "--acme-plan", "--config", sample))["mode"] == "external"
+    decision = json.loads(run(BIN, "--config", sample, "--explain", "GET", "console.internal.example.com", "/"))
+    assert decision["route_id"] == "owner-internal-console"
+    assert run(BIN, "--version").startswith("veriprox ")
     crds = run(BIN, "--k8s-crds")
     assert crds == (ROOT / "k8s/crds.yaml").read_text()
     custom = {d["spec"]["names"]["kind"]: d["spec"]["versions"][0]["schema"]["openAPIV3Schema"]

@@ -156,6 +156,12 @@ pub fn Stream.sni(s: Stream) -> Option<str> needs { Native } {
 }
 
 pub fn Stream.wait(s: Stream, ms: u64) -> i32 needs { Native, std.sys.Poll, std.sys.Clock } {
+    // Avoid allocating a poller for a request already on its way back
+    // from a local origin. Longer waits still yield to the scheduler.
+    if ms > 1 {
+        let ready = Native.wait(s.fd.borrow().raw_fd(), s.session, -1, .None, 1)
+        if ready != 0 { return ready }
+    }
     wait_ready(s.fd.borrow().raw_fd(), s.session, -1, .None, ms)
 }
 
