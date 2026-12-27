@@ -30,7 +30,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: veriprox
-          image: ghcr.io/dymoo/veriprox:0.3.0-rc.1
+          image: ghcr.io/dymoo/veriprox:0.3.0-rc.1@sha256:f07b712b8079777fcc5b11c03b4f1a2dfef8d75cdc75f11ae380c638cc327dad
           imagePullPolicy: IfNotPresent
           args:
             - "--serve"

@@ -15,3 +15,7 @@ Run `tools/native tools/verify` for the complete repository gate. In addition to
 To check a packaged binary independently, set `VERIPROX` to its path and run `tools/native python3 tests/contracts.py` followed by `tools/native python3 tests/live.py`. This uses the pinned HTTP/3-capable curl. No homelab credentials or production traffic are needed.
 
 These tests depend on the Blood compiler, runtime and libraries. They give no unbounded mathematical proof or verification of the network stack. The previous Lean files remain in git history at `df35ed1`.
+
+### Concurrent reload rehearsal
+
+Run `VERIPROX=./target/veriprox python3 tests/soak.py` for the longer local check. Eight clients keep their original TCP or TLS connection open while a ninth client submits 25 valid updates and 25 invalid ones. Each of the two local origins must receive 4,000 requests. The test also checks that the generation reaches 26 and both reload counters agree with the submitted changes. The smaller CI invocation uses the same assertions.

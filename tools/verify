@@ -14,3 +14,4 @@ blood --frozen build veriprox.bench.main -o ./target/veriprox-bench
 export VERIPROX="$PWD/target/veriprox"
 python3 tests/contracts.py
 python3 tests/live.py
+python3 tests/soak.py --requests 40 --changes 5
