@@ -3,8 +3,8 @@ namespace veriprox.server
 priv fn h2_fields(fields: Vec<http.H2Field>) -> Option<Vec<veriprox.core.HeaderPair>> {
     let out: Vec<veriprox.core.HeaderPair> = []
     for h in fields {
-        let name = std.text.from_utf8(h.name) catch { _ => return .None }
-        let value = std.text.from_utf8(h.value) catch { _ => return .None }
+        let name = std.text.from_utf8(h.name) catch { std.Malformed { .. } => return .None }
+        let value = std.text.from_utf8(h.value) catch { std.Malformed { .. } => return .None }
         out.push(veriprox.core.HeaderPair { name, value })
     }
     .Some(out)
@@ -103,7 +103,7 @@ priv fn serve_h2(
                 let .Ok(frame) = streams.pending[i].replies.try_recv() else { break }
                 streams.pending[i].last_ns = now
                 last = now
-                done = h2_reply(mut c, frame, mut tx) catch { _ => {
+                done = h2_reply(mut c, frame, mut tx) catch { http.H2Error { .. } => {
                     c.reset(stream_id, .Internal, mut tx)
                     true
                 } }
@@ -116,7 +116,7 @@ priv fn serve_h2(
             if done { Streams.discard(mut streams, id); served += 1 } else { i += 1 }
         }
         if !tx.is_empty() {
-            client.write(tx, limits.idle_timeout_ms) catch { _ => return }
+            if (try client.write(tx, limits.idle_timeout_ms)).is_err() { return }
             tx.clear()
         }
         if (draining || c.draining()) && !Streams.busy(streams) && c.active() == 0 { return }
@@ -126,7 +126,7 @@ priv fn serve_h2(
         if ready == 0 { continue }
         if ready < 0 { return }
         rx.clear()
-        let n = client.read(mut rx, limits.idle_timeout_ms) catch { _ => return }
+        let .Ok(n) = (try client.read(mut rx, limits.idle_timeout_ms)) else { return }
         if n == 0 { return }
         last = std.sys.Clock.now()
         let at: u64 = 0
@@ -141,7 +141,7 @@ priv fn serve_h2(
                 continue
             } }
             if event is .Some(ev) {
-                h2_input(mut c, mut streams, ev, jobs, peer, sni, hello, mut tx) catch { _ => return }
+                h2_input(mut c, mut streams, ev, jobs, peer, sni, hello, mut tx) catch { http.H2Error { .. } => return }
             } else if at == before { return }
         }
     }

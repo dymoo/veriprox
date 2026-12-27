@@ -633,7 +633,8 @@ pub fn query_type_matches(value: str, kind: str) -> bool {
             if value.byte(i) < '0' || value.byte(i) > '9' { return false }
         }
         let n = if value.starts_with("+") { value[1..].clone() } else { value.clone() }
-        let _ = std.num.parse_i64(n) catch { _ => return false }
+        let parsed: Option<i64> = try std.num.parse_i64(n)
+        if parsed.is_none() { return false }
         return true
     }
     if kind == "uuid" {

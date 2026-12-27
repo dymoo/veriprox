@@ -175,21 +175,17 @@ pub fn register_ha_pool(
                     stream_id: 0,
                     payload: std.bytes.of_str(std.json.encode(reg)),
                 }
-                let reply = TunnelTransport.send_and_recv(sid, move frame) catch {
-                    _ => {
-                        TunnelTransport.close_session(sid)
-                        pool.slots[i].state = .Disconnected
-                        pool.slots[i].consecutive_failures += 1
-                        continue
-                    }
+                let .Ok(reply) = (try TunnelTransport.send_and_recv(sid, move frame)) else {
+                    TunnelTransport.close_session(sid)
+                    pool.slots[i].state = .Disconnected
+                    pool.slots[i].consecutive_failures += 1
+                    continue
                 }
-                let ack_str = std.text.from_utf8_slice(reply.payload.view_of()) catch { _ => "" }
-                let ack = std.json.decode<RegisterAckPayload>(ack_str) catch {
-                    _ => {
-                        TunnelTransport.close_session(sid)
-                        pool.slots[i].state = .Disconnected
-                        continue
-                    }
+                let .Ok(ack) = (try std.json.decode_bytes<RegisterAckPayload>(reply.payload)) else {
+                    TunnelTransport.close_session(sid)
+                    pool.slots[i].state = .Disconnected
+                    pool.slots[i].consecutive_failures += 1
+                    continue
                 }
                 if !ack.accepted {
                     TunnelTransport.close_session(sid)

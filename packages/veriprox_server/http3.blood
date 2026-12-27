@@ -103,22 +103,25 @@ priv fn h3_output(mut server: vp_h3.Server, mut streams: Streams) needs { quic.N
     let now = std.sys.Clock.now()
     for key in Streams.expired(streams, now) {
         Streams.discard(mut streams, key)
-        let id = quic.StreamId.from_raw(key.stream) catch { _ => continue }
+        let .Ok(id) = (try quic.StreamId.from_raw(key.stream)) else { continue }
         server.cancel_stream(key.connection, id, 0x10c)
     }
     let i: u64 = 0
     while i < streams.pending.len_linear() {
         let key = streams.pending[i].key
-        let id = quic.StreamId.from_raw(key.stream) catch { _ => { Streams.discard(mut streams, key); continue } }
+        let .Ok(id) = (try quic.StreamId.from_raw(key.stream)) else { Streams.discard(mut streams, key); continue }
         let done = false
         for _ in 0..8 {
             if server.backpressured(key.connection, id) { break }
             let .Ok(frame) = streams.pending[i].replies.try_recv() else { break }
             streams.pending[i].last_ns = now
-            done = h3_reply(mut server, id, frame) catch { _ => {
-                server.cancel_stream(key.connection, id, 0x102)
-                true
-            } }
+            done = match try h3_reply(mut server, id, frame) {
+                .Ok(finished) => finished
+                .Err(_) => {
+                    server.cancel_stream(key.connection, id, 0x102)
+                    true
+                }
+            }
             if done { break }
         }
         if (now - streams.pending[i].last_ns) / 1000000 >= streams.limits.idle_timeout_ms {
@@ -136,7 +139,7 @@ priv fn serve_quic(
     defer bound.close()
     let .Some(tls) = cfg.listeners.https else { return }
     let .Some(material) = identity else { return }
-    let addr = std.sys.SocketAddr.parse(tls.quic_listen ?? tls.listen) catch { _ => return }
+    let addr = std.sys.SocketAddr.parse(tls.quic_listen ?? tls.listen) catch { std.Malformed { .. } => return }
     let limits = cfg.limits
     let options = quic.ServerConfig {
         cert_pem: material.cert.clone(), key_pem: material.key.clone(),
@@ -150,7 +153,7 @@ priv fn serve_quic(
         max_header_fields: limits.max_header_count + 4, max_body_size: limits.max_body_bytes,
         settings: vp_h3.Settings { max_field_section_size: limits.max_header_bytes },
     }
-    let server = vp_h3.Server.bind(addr, options, http_config) catch { _ => return }
+    let .Ok(server) = (try vp_h3.Server.bind(addr, options, http_config)) else { return }
     defer server.close()
     let _ = bound.send(true)
     let streams = Streams.new(limits)
@@ -176,12 +179,12 @@ priv fn serve_quic(
             if (!Streams.busy(streams) && elapsed >= 100) || elapsed >= cfg.observability.graceful_shutdown_secs * 1000 { break }
         }
         let wait_ms: u64 = if streams.pending.is_empty_linear() { 50 } else { 1 }
-        server.drive_once(wait_ms) catch { _ => { traffic.draining.store(true, .Release); break } }
+        if (try server.drive_once(wait_ms)).is_err() { traffic.draining.store(true, .Release); break }
         while server.next_event() is .Some(event) {
             h3_input(mut server, mut streams, move event, jobs, mut peers, traffic, m)
         }
         h3_output(mut server, mut streams)
-        server.flush_all() catch { _ => { traffic.draining.store(true, .Release); break } }
+        if (try server.flush_all()).is_err() { traffic.draining.store(true, .Release); break }
     }
     for _ in 0..peers.len() {
         let _ = traffic.open.fetch_sub(1, .AcqRel)

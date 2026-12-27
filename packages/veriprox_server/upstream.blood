@@ -131,7 +131,7 @@ pub fn check_origin_identities(cfg: veriprox.core.ProxyConfig) -> bool needs { v
         if route.upstream is .Some(up) {
             if (try read_bearer(up)).is_err() { return false }
             if up.tls_identity() is .Some(pin) {
-                let ctx = origin_context(pin) catch { _ => return false }
+                let .Ok(ctx) = (try origin_context(pin)) else { return false }
                 ctx.close()
             }
         }
@@ -292,7 +292,8 @@ priv fn parse_origin_head(raw: [u8]) -> OriginHead fails { veriprox.io.Error } {
             if length.is_some() || chunked || !veriprox.core.eq_ascii_icase(value, "chunked") { fail .Read }
             chunked = true
         } else if veriprox.core.eq_ascii_icase(name, "x-veriprox-cost") {
-            cost = std.num.parse_u64(value) catch { _ => 0 }
+            let parsed: Option<u64> = try std.num.parse_u64(value)
+            cost = parsed ?? 0
         } else { fields.push(veriprox.core.HeaderPair { name, value }) }
     }
     let persistent = !header_token(fields, "connection", "close")

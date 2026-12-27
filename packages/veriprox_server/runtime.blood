@@ -8,8 +8,6 @@ pub struct RuntimeState {
     pub waf_state: veriprox.core.WafState
     pub swarm: veriprox.core.SwarmShield
     pub generation: u64
-    pub rr_counter: u64
-    pub healthy_endpoints: Map<str, bool>
     pub sip_key: std.crypto.SipKey
 }
 
@@ -30,8 +28,6 @@ pub fn RuntimeState.from_config(
         waf_state,
         swarm,
         generation: 1,
-        rr_counter: 0,
-        healthy_endpoints: Map.new(),
         sip_key,
     }
 }
@@ -75,28 +71,4 @@ pub fn RuntimeState.reload(
     st.router = move next_router
     st.generation += 1
     .Ok(st.generation)
-}
-
-/// Pick the next healthy upstream endpoint using round-robin selection.
-pub fn RuntimeState.pick_endpoint(mut st: RuntimeState, endpoints: [str]) -> Option<str> {
-    if endpoints.len() == 0 { return .None }
-    let start = st.rr_counter % endpoints.len()
-    st.rr_counter += 1
-
-    // Prefer endpoints marked healthy (or not yet probed)
-    for offset in 0..endpoints.len() {
-        let idx = (start + offset) % endpoints.len()
-        let ep = endpoints[idx]
-        let is_healthy = st.healthy_endpoints.get_cloned(ep) ?? true
-        if is_healthy {
-            return .Some(ep.clone())
-        }
-    }
-    // Fail-open fallback to round-robin if all endpoints transiently failed probes
-    .Some(endpoints[start].clone())
-}
-
-/// Mark an upstream endpoint healthy or unhealthy (called by active health prober).
-pub fn RuntimeState.set_endpoint_health(mut st: RuntimeState, endpoint: str, healthy: bool) {
-    st.healthy_endpoints.insert(endpoint.clone(), healthy)
 }

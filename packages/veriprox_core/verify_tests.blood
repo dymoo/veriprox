@@ -322,7 +322,7 @@ test "pkg/verify: shrinking property tests for CL+TE smuggling, canonicalizer, r
 
     // Property 4: CountMin conservative sketch NEVER underestimates true count
     verify.property(.{ name: "prop_countmin_no_underestimate", seed: 404, trials: 80 }) { mut t =>
-        let cm = sketch.CountMin.with_dimensions(256, 4, 42) catch { _ => return false }
+        let .Ok(cm) = (try sketch.CountMin.with_dimensions(256, 4, 42)) else { return false }
         let target_key = "principal_${t.uint_span(1, 50)}"
         let adds = t.uint_span(1, 20)
         let expected: u64 = 0
@@ -510,7 +510,7 @@ test "pkg/verify: compare canonical paths and WAF dispatch with independent orac
         },
         { body: str =>
             let cfg = default_standalone_config("127.0.0.1:8000")
-            let target = canonicalize_target("/") catch { _ => return false }
+            let .Ok(target) = (try canonicalize_target("/")) else { return false }
             let profile = profile_client("GET", 1, [], .None)
             evaluate_waf(cfg.waf, cfg.routes[0], target, [], body, profile, 0).score > 0
         },

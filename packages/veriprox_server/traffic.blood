@@ -106,7 +106,7 @@ pub fn Traffic.publish(t: Traffic, rt: std.sync.Shared<std.sync.Mutex<RuntimeSta
 }
 
 pub fn Snapshot.route(s: Snapshot, req: veriprox.core.IncomingRequest) -> Option<u64> {
-    let canon = veriprox.core.canonicalize_target(req.raw_target) catch { _ => return .None }
+    let .Ok(canon) = (try veriprox.core.canonicalize_target(req.raw_target)) else { return .None }
     match s.router.match_route(req.host, canon.path, req.method) {
         .Matched(i) => .Some(i)
         _ => .None
@@ -156,7 +156,7 @@ pub fn Traffic.evaluate(t: Traffic, m: ProxyMetrics, s: Snapshot, req: veriprox.
     let ticket = Ticket { shard }
     t.shards[shard].with { mut sh =>
         sh.refresh(s)
-        let n = sh.guard_index(id) catch { _ => return .None }
+        let .Ok(n) = (try sh.guard_index(id)) else { return .None }
         let outcome = veriprox.core.evaluate_request_pipeline(s.router, mut sh.waf, mut sh.guards[n].shield, req)
         if idx is .Some(i) {
             for signal in sh.waf.last_signals {
@@ -191,7 +191,7 @@ priv fn sticky_value(headers: [veriprox.core.HeaderPair], name: str) -> Option<s
     for h in headers {
         if !veriprox.core.eq_ascii_icase(h.name, "cookie") { continue }
         for cookie in h.value.split(";") {
-            let sep = cookie.find("=") catch { _ => continue }
+            let sep = cookie.find("=") catch { std.NotFound {} => continue }
             if cookie[0..sep].trim() == name {
                 let value = cookie[sep + 1..].trim()
                 if !value.is_empty() { return .Some(value) }

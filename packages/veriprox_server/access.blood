@@ -81,8 +81,8 @@ priv fn lookup_access_key(
     if !refresh { return cached }
     // No network operations under the cache lock. A missing, expired or
     // unrecognized key fails closed even while another request refreshes.
-    let payload = veriprox.io.get_json(url, ca, std.Redacted.new(""), 524288) catch { _ => return .None }
-    let doc = std.json.decode<KeyDocument>(payload) catch { _ => return .None }
+    let .Ok(payload) = (try veriprox.io.get_json(url, ca, std.Redacted.new(""), 524288)) else { return .None }
+    let doc = std.json.decode<KeyDocument>(payload) catch { std.json.Bad { .. } => return .None }
     if doc.keys.is_empty() || doc.keys.len() > 64 { return .None }
     let selected = select_key(doc.keys, kid)
     traffic.keys.with { mut cache =>
@@ -115,7 +115,7 @@ priv fn access_signature(key: AccessKey, alg: str, message: str, sig: [u8]) -> b
 
 priv fn allowed_audience(aud: std.json.Value, allowed: Vec<str>) -> bool {
     if aud is .Str { value } { return !value.is_empty() && allowed.contains(value) }
-    let values = std.json.decode<Vec<str>>(std.json.encode(aud)) catch { _ => return false }
+    let values = std.json.decode<Vec<str>>(std.json.encode(aud)) catch { std.json.Bad { .. } => return false }
     for v in values {
         if !v.is_empty() && allowed.contains(v) { return true }
     }
@@ -129,7 +129,7 @@ priv fn access_subject(
     let parts = token.split(".")
     if parts.len() != 3 || parts[0].len() > 2048 { return .None }
     let hdr_raw = jwt_bytes(parts[0]) ?? return .None
-    let header = std.json.decode_bytes<JwtHeader>(hdr_raw) catch { _ => return .None }
+    let header = std.json.decode_bytes<JwtHeader>(hdr_raw) catch { std.json.Bad { .. } => return .None }
     if header.kid.is_empty() || header.kid.len() > 256 || !header.crit.is_empty() || !header.b64
         || !(header.alg == "RS256" || header.alg == "ES256") { return .None }
     let sig = jwt_bytes(parts[2]) ?? return .None
@@ -138,7 +138,7 @@ priv fn access_subject(
     let message = "${parts[0]}.${parts[1]}"
     if !access_signature(key, header.alg, message, sig) { return .None }
     let payload = jwt_bytes(parts[1]) ?? return .None
-    let claims = std.json.decode_bytes<SignedClaims>(payload) catch { _ => return .None }
+    let claims = std.json.decode_bytes<SignedClaims>(payload) catch { std.json.Bad { .. } => return .None }
     let now = std.sys.Clock.wall().ns / 1000000000
     if claims.iss != "https://$team.cloudflareaccess.com" || claims.exp <= now
         || (claims.nbf ?? 0) > now + 30 || (claims.iat ?? 0) > now + 30

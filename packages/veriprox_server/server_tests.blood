@@ -78,7 +78,7 @@ test "zero-socket proxy E2E: header scrubbing, log redaction, healthcheck suppre
     let mock_up_chk = mock_up.share()
     defer std.sync.Shared.release_mutex(move mock_up_chk)
 
-    let ring = std.sync.Shared.new_mutex<AuditRingBuffer>(AuditRingBuffer.new(64))
+    let ring = std.sync.Shared.new_mutex<AuditRingBuffer>(audit_ring_buffer(64))
     let ring_chk = ring.share()
     defer std.sync.Shared.release_mutex(move ring_chk)
 

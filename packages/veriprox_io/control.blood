@@ -42,7 +42,7 @@ pub layer ClusterHttp.Live: ClusterHttp needs { Native } {
 /// Read only the local connector's fixed metrics path. The arbitrary URL
 /// and bearer-token client remains HTTPS-only.
 pub fn local_metrics(address: str) -> Option<str> needs { Native } {
-    let addr = std.sys.SocketAddr.parse(address) catch { _ => return .None }
+    let addr = std.sys.SocketAddr.parse(address) catch { std.Malformed { .. } => return .None }
     let local = match addr.ip() {
         .V4(ip) => ip.bits() >> 24 == 127
         .V6(ip) => ip.hi == 0 && ip.lo == 1

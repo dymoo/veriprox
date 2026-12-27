@@ -256,13 +256,6 @@ priv fn method_label(method: str) -> str {
     }
 }
 
-pub fn ProxyMetrics.record_request(
-    m: ProxyMetrics, route: str, method: str, status: u16, latency_us: u64,
-    profile: str, waf: str, swarm: str,
-) {
-    m.record_http(route, "http1", method, status, latency_us, profile, waf, swarm)
-}
-
 pub fn ProxyMetrics.record_http(
     m: ProxyMetrics, route: str, protocol: str, method: str, status: u16, latency_us: u64,
     profile: str, waf: str, swarm: str,
@@ -291,19 +284,20 @@ pub fn ProxyMetrics.reloaded(m: ProxyMetrics, ok: bool, generation: u64) needs {
 }
 
 pub fn ProxyMetrics.collect_process(m: ProxyMetrics) needs { std.sys.Fs } {
-    let stat = std.sys.Fs.read_text("/proc/self/status") catch { _ => return }
+    let stat = std.sys.Fs.read_text("/proc/self/status") catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
     for line in stat.lines() {
         if line.starts_with("VmRSS:") {
             let parts = line[6..].trim().split(" ")
-            let kb = std.num.parse_u64(parts[0]) catch { _ => continue }
+            let parsed: Option<u64> = try std.num.parse_u64(parts[0])
+            let kb = parsed ?? continue
             m.process_resident_memory_bytes.set((kb * 1024).to_i64())
         }
     }
-    let fds = std.sys.Fs.list("/proc/self/fd") catch { _ => return }
+    let fds = std.sys.Fs.list("/proc/self/fd") catch { std.sys.IoError { .. } => return }
     m.process_open_fds.set(fds.len().to_i64())
 }
 
-pub fn render_metrics_response(
+priv fn render_metrics_response(
     router: veriprox.core.CompiledRouter,
     m: ProxyMetrics,
     peer_ip: str,

@@ -113,8 +113,8 @@ pub fn inspect_mcp_jsonrpc(body: [u8], policy: McpPolicyConfig) -> McpInspection
         .Ok(rv) => rv
         .Err(_) => return .Blocked { reason: "malformed JSON-RPC 2.0 MCP envelope" }
     }
-    let method_str = req_view.method_str() catch {
-        _ => return .Blocked { reason: "invalid mcp method" }
+    let .Ok(method_str) = (try req_view.method_str()) else {
+        return .Blocked { reason: "invalid mcp method" }
     }
     if !policy.allowed_jsonrpc_methods.is_empty() && !policy.allowed_jsonrpc_methods.contains(method_str) {
         return .Blocked { reason: "mcp method is not allowed" }

@@ -47,14 +47,14 @@ test "OpenSSL loopback negotiates the expected SAN and captures the ClientHello"
 }
 
 priv fn send_tls(port: u16, cert: std.bytes.Bytes, key: std.bytes.Bytes, expiry: i64) -> bool needs { Native, std.sys.Net } {
-    let client = TlsContext.origin(cert, key, cert) catch { _ => return false }
+    let .Ok(client) = (try TlsContext.origin(cert, key, cert)) else { return false }
     defer client.close()
-    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => return false }
-    let conn = Stream.take(move fd) catch { _ => return false }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { std.sys.IoError { .. } => return false }
+    let .Ok(conn) = (try Stream.take(move fd)) else { return false }
     defer conn.close()
     let empty = std.bytes.Bytes.new()
-    conn.handshake(client, "localhost", mut empty.slice_mut(0, 0), 3000) catch { _ => return false }
-    conn.write(b"hello", 1000) catch { _ => return false }
+    if (try conn.handshake(client, "localhost", mut empty.slice_mut(0, 0), 3000)).is_err() { return false }
+    if (try conn.write(b"hello", 1000)).is_err() { return false }
     conn.peer_expiry() == expiry
 }
 

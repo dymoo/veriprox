@@ -80,25 +80,31 @@ priv fn client_error(client: veriprox.io.Stream, m: ProxyMetrics, status: u16) n
 priv fn next_request(
     client: veriprox.io.Stream, mut rx: std.bytes.Bytes, limits: veriprox.core.LimitsConfig, m: ProxyMetrics,
 ) -> Option<(veriprox.core.ParsedHttp1Request, Vec<u8>)> needs { veriprox.io.Native, std.sys.Clock, std.sys.Poll } {
-    let head = read_client_head(client, mut rx, limits) catch {
-        veriprox.io.Error.Closed => return .None
-        veriprox.io.Error.Timeout => { client_error(client, m, 408); return .None }
-        veriprox.core.FramingError.BodyTooLarge => { client_error(client, m, 413); return .None }
-        veriprox.core.FramingError.HeadersTooLarge | veriprox.core.FramingError.TooManyHeaders => {
-            client_error(client, m, 431)
-            return .None
-        }
-        _ => { client_error(client, m, 400); return .None }
+    let message = read_message(client, mut rx, limits) catch {
+        ReadFailure.Closed => return .None
+        ReadFailure.Reject(code) => { client_error(client, m, code); return .None }
     }
-    let data = read_client_body(client, mut rx, head, limits) catch {
-        veriprox.io.Error.Timeout => { client_error(client, m, 408); return .None }
-        veriprox.core.FramingError.BodyTooLarge | veriprox.core.FramingError.ChunkTooLarge => {
-            client_error(client, m, 413)
-            return .None
-        }
-        _ => { client_error(client, m, 400); return .None }
+    .Some(move message)
+}
+
+priv enum ReadFailure { Closed, Reject(u16) }
+
+priv fn read_message(
+    client: veriprox.io.Stream, mut rx: std.bytes.Bytes, limits: veriprox.core.LimitsConfig,
+) -> (veriprox.core.ParsedHttp1Request, Vec<u8>)
+    needs { veriprox.io.Native, std.sys.Clock, std.sys.Poll } fails { ReadFailure }
+{
+    try {
+        let head = read_client_head(client, mut rx, limits)?
+        let data = read_client_body(client, mut rx, head, limits)?
+        (head, data)
+    } catch {
+        veriprox.io.Error.Closed => fail .Closed
+        veriprox.io.Error.Timeout => fail .Reject(408)
+        veriprox.core.FramingError.BodyTooLarge | veriprox.core.FramingError.ChunkTooLarge => fail .Reject(413)
+        veriprox.core.FramingError.HeadersTooLarge | veriprox.core.FramingError.TooManyHeaders => fail .Reject(431)
+        _ => fail .Reject(400)
     }
-    .Some((head, data))
 }
 
 priv fn wall_ms() -> u64 needs { std.sys.Clock } {
@@ -110,7 +116,7 @@ priv fn wait_keepalive(s: veriprox.io.Stream, traffic: Traffic, idle_ms: u64) ->
 {
     let start = std.sys.Clock.now()
     while !traffic.draining.load(.Acquire) {
-        let remaining = time_left(start, idle_ms) catch { _ => return false }
+        let .Ok(remaining) = (try time_left(start, idle_ms)) else { return false }
         let ready = s.wait(std.num.min(remaining, 200))
         if ready != 0 { return ready > 0 }
     }

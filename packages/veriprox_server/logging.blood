@@ -40,7 +40,7 @@ pub struct AuditRingBuffer {
     pub max_lines: u64
 }
 
-pub fn AuditRingBuffer.new(max_lines: u64) -> AuditRingBuffer {
+priv fn audit_ring_buffer(max_lines: u64) -> AuditRingBuffer {
     AuditRingBuffer { lines: [], suppressed_count: 0, max_lines: std.num.max(max_lines, 16) }
 }
 
@@ -100,7 +100,7 @@ priv fn send_logs(t: Traffic, m: ProxyMetrics, destination: Option<str>)
     let .Some(url) = destination else { return }
     let last: i64 = 0
     loop {
-        let first = t.logs.recv() catch { _ => return }
+        let first = t.logs.recv() catch { std.sync.ChannelClosed {} => return }
         let batch: Vec<str> = [first]
         let size = batch[0].len()
         while batch.len() < 32 && size < 262144 {

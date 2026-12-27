@@ -13,7 +13,7 @@ pub struct HandledHttpResponse {
 
 /// Pure effect-driven request handler wiring `veriprox_core` -> `Upstream` -> `AuditSink` -> `ProxyMetrics`.
 /// Runs deterministically with ZERO sockets when provided `{ Upstream.Mock, AuditSink.Memory, std.sys.Clock.Fixed }`!
-pub fn handle_incoming_request(
+priv fn handle_incoming_request(
     rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
     m: ProxyMetrics,
     req: veriprox.core.IncomingRequest,
@@ -40,10 +40,10 @@ pub fn handle_incoming_request(
             let waf_act = permit.waf_action().as_str()
             let resp_hdrs_cfg = permit.response_headers().to_vec()
 
-            // Pick next healthy endpoint via round-robin
-            let ep_opt = std.sync.Shared.with_mutex(rt) { mut st =>
-                st.pick_endpoint(permit.upstream_endpoints())
-            }
+            // The zero-socket fixture uses the first configured destination.
+            // Production selection and health are exercised in tests/live.py.
+            let eps = permit.upstream_endpoints()
+            let ep_opt: Option<str> = if eps.len() > 0 { .Some(eps[0].clone()) } else { .None }
             let endpoint = match ep_opt {
                 .Some(ep) => ep
                 .None => {
@@ -53,7 +53,7 @@ pub fn handle_incoming_request(
                         permit.abort(mut st.waf_state, mut st.swarm, trust_cfg, 502, lat_us, now_ms)
                     }
                     AuditSink.emit(move audit, obs_cfg)
-                    m.record_request(route_id, method, 502, lat_us, client_cls, waf_act, "allow")
+                    m.record_http(route_id, "http1", method, 502, lat_us, client_cls, waf_act, "allow")
                     return HandledHttpResponse {
                         status: 502,
                         headers: [veriprox.core.HeaderPair { name: "Content-Type", value: "text/plain" }],
@@ -91,7 +91,7 @@ pub fn handle_incoming_request(
                         )
                     }
                     AuditSink.emit(move audit, obs_cfg)
-                    m.record_request(route_id, method, status, lat_us, client_cls, waf_act, "allow")
+                    m.record_http(route_id, "http1", method, status, lat_us, client_cls, waf_act, "allow")
                     HandledHttpResponse {
                         status,
                         headers: out_headers,
@@ -105,7 +105,7 @@ pub fn handle_incoming_request(
                         permit.abort(mut st.waf_state, mut st.swarm, trust_cfg, 502, lat_us, now_ms)
                     }
                     AuditSink.emit(move audit, obs_cfg)
-                    m.record_request(route_id, method, 502, lat_us, client_cls, waf_act, "allow")
+                    m.record_http(route_id, "http1", method, 502, lat_us, client_cls, waf_act, "allow")
                     HandledHttpResponse {
                         status: 502,
                         headers: [veriprox.core.HeaderPair { name: "Content-Type", value: "text/plain" }],
@@ -130,7 +130,7 @@ pub fn handle_incoming_request(
             AuditSink.emit(move audit, obs_cfg)
             match kind {
                 .Redirect => {
-                    m.record_request("_redirect", req.method, status, lat_us, "unknown", "allow", "allow")
+                    m.record_http("_redirect", "http1", req.method, status, lat_us, "unknown", "allow", "allow")
                     let hdrs = hdrs_init
                     hdrs.push(veriprox.core.HeaderPair { name: "Location", value: loc })
                     HandledHttpResponse {
@@ -142,7 +142,7 @@ pub fn handle_incoming_request(
                     }
                 }
                 .Reject => {
-                    m.record_request("_reject", req.method, status, lat_us, "unknown", "block", "throttle")
+                    m.record_http("_reject", "http1", req.method, status, lat_us, "unknown", "block", "throttle")
                     let hdrs: Vec<veriprox.core.HeaderPair> = [
                         veriprox.core.HeaderPair { name: "Content-Type", value: "application/json" },
                     ]
@@ -163,7 +163,7 @@ pub fn handle_incoming_request(
                     }
                 }
                 .Abort => {
-                    m.record_request("_abort", req.method, 403, lat_us, "unknown", "abort", "abort")
+                    m.record_http("_abort", "http1", req.method, 403, lat_us, "unknown", "abort", "abort")
                     HandledHttpResponse {
                         status: 403,
                         headers: [],
@@ -194,7 +194,7 @@ priv fn build_upstream_target(path: str, raw_query: str) -> str from {} {
 priv fn compute_alt_svc(https: Option<veriprox.core.HttpsConfig>) -> Option<str> {
     match https {
         .Some(hc) if hc.enable_http3 => {
-            let addr = std.sys.SocketAddr.parse(hc.quic_listen ?? hc.listen) catch { _ => return .None }
+            let addr = std.sys.SocketAddr.parse(hc.quic_listen ?? hc.listen) catch { std.Malformed { .. } => return .None }
             let port = hc.advertised_http3_port ?? addr.port()
             .Some("h3=\":$port\"; ma=${hc.alt_svc_max_age}")
         }

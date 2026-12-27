@@ -93,7 +93,7 @@ test "pkg/verify: concurrent slot and budget histories linearize against a seque
         }
         let calls: Vec<verify.Call<BudgetOp>> = []
         for history in workers {
-            for call in history { calls.push(call.clone()) }
+            for call in history { calls.push(call) }
         }
         spec.linearizable(calls, .{ name: "shared_swarm", max_configs: 250000 })
         let result = std.sync.Mutex.into_inner(move shared)

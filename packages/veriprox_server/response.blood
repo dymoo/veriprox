@@ -146,12 +146,12 @@ pub fn Destination.abort(to: Destination) {
 pub fn Destination.respond(
     to: Destination, mut state: ReplyState, status: u16, fields: [veriprox.core.HeaderPair], body: [u8],
 ) needs { veriprox.io.Native } {
-    try {
-        to.head(mut state, status, fields, .Some(body.len()), false)?
-        to.data(state, body)?
-        to.finish(state)?
-    } catch {
-        _ => { state.keep = false; to.abort() }
+    let sent = (try to.head(mut state, status, fields, .Some(body.len()), false)).is_ok()
+        && (try to.data(state, body)).is_ok()
+        && (try to.finish(state)).is_ok()
+    if !sent {
+        state.keep = false
+        to.abort()
     }
 }
 

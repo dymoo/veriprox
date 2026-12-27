@@ -62,11 +62,11 @@ priv fn wait_ready(a: i32, tls_a: Option<SessionPtr>, b: i32, tls_b: Option<Sess
 {
     let ready = Native.wait(a, tls_a, b, tls_b, 0)
     if ready != 0 || ms == 0 { return ready }
-    let p = std.sys.Poll.open() catch { _ => return -1 }
+    let p = std.sys.Poll.open() catch { std.sys.IoError { .. } => return -1 }
     defer { let _ = try std.sys.Poll.close(mut p) }
-    std.sys.Poll.register(mut p, a, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { _ => return -1 }
+    std.sys.Poll.register(mut p, a, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return -1 }
     if b >= 0 {
-        std.sys.Poll.register(mut p, b, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable)) catch { _ => return -1 }
+        std.sys.Poll.register(mut p, b, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return -1 }
     }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
     let start = std.sys.Clock.now()
@@ -74,7 +74,7 @@ priv fn wait_ready(a: i32, tls_a: Option<SessionPtr>, b: i32, tls_b: Option<Sess
         let elapsed = (std.sys.Clock.now() - start) / 1000000
         if elapsed >= ms { return 0 }
         let wait_ns = std.num.min(ms - elapsed, 200) * 1000000
-        let _ = std.sys.Poll.wait(mut p, mut events, .Some(wait_ns)) catch { _ => return -1 }
+        let _ = std.sys.Poll.wait(mut p, mut events, .Some(wait_ns)) catch { std.sys.IoError { .. } => return -1 }
         let fresh = Native.wait(a, tls_a, b, tls_b, 0)
         if fresh != 0 { return fresh }
     }
@@ -206,8 +206,8 @@ pub fn dial(endpoint: str, ms: u64) -> Stream
     for ip in ips {
         let elapsed = (std.sys.Clock.now() - start) / 1_000_000
         if elapsed >= ms { fail .Timeout }
-        let addr = std.sys.SocketAddr.parse_ip(ip, port.to_u16()) catch { _ => continue }
-        let sock = connect_addr(addr, ms - elapsed) catch { _ => continue }
+        let addr = std.sys.SocketAddr.parse_ip(ip, port.to_u16()) catch { std.Malformed { .. } => continue }
+        let .Ok(sock) = (try connect_addr(addr, ms - elapsed)) else { continue }
         return move sock
     }
     fail .Connect

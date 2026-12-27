@@ -9,8 +9,8 @@ priv fn serve_control(
     provide { AdminApi.Live(move handle) } {
         while !traffic.draining.load(.Acquire) {
             if !veriprox.io.wait_listener(fd, 100) { continue }
-            let client = std.sys.Net.accept(fd) catch { _ => continue }
-            let s = veriprox.io.Stream.take(move client) catch { _ => continue }
+            let client = std.sys.Net.accept(fd) catch { std.sys.IoError { .. } => continue }
+            let .Ok(s) = (try veriprox.io.Stream.take(move client)) else { continue }
             let to = Destination.Direct(move s)
             defer to.close()
             let .Some(c) = client_stream(to) else { continue }
@@ -38,7 +38,10 @@ priv fn serve_control(
             } else if exporter {
                 to.respond(mut state, 404, [], b"not found\n")
             } else {
-                let text = std.text.from_utf8(data) catch { _ => "" }
+                let .Ok(text) = (try std.text.from_utf8(data)) else {
+                    json_reply(to, mut state, 400, r#"{"error":"invalid_utf8"}"#)
+                    continue
+                }
                 dispatch_admin(to, mut state, req, path, text, rt, traffic, m)
             }
         }
@@ -67,9 +70,9 @@ priv fn dispatch_admin(
     if method == "GET" && path == "/waf/traces" { json_reply(to, mut state, 200, std.json.encode(traffic.traces())); return }
     if path == "/explain" && (method == "POST" || method == "GET") {
         let query = if method == "POST" {
-            std.json.decode<ExplainRequest>(body) catch { _ => { json_reply(to, mut state, 400, bad); return } }
+            std.json.decode<ExplainRequest>(body) catch { std.json.Bad { .. } => { json_reply(to, mut state, 400, bad); return } }
         } else {
-            let target = veriprox.core.canonicalize_target(req.target) catch { _ => { json_reply(to, mut state, 400, bad); return } }
+            let .Ok(target) = (try veriprox.core.canonicalize_target(req.target)) else { json_reply(to, mut state, 400, bad); return }
             let args = ExplainRequest { host: "", target: "/" }
             for pair in target.query_params {
                 if pair.name == "host" { args.host = pair.value.clone() }
@@ -83,7 +86,7 @@ priv fn dispatch_admin(
         return
     }
     let result: Result<AdminReloadResult, AdminError> = if method == "POST" && path == "/load" {
-        let cfg = veriprox.core.parse_config_json(body) catch { _ => {
+        let cfg = veriprox.core.parse_config_json(body) catch { std.json.Bad { .. } => {
             m.reloaded(false, 0)
             json_reply(to, mut state, 400, bad)
             return
@@ -101,7 +104,7 @@ priv fn dispatch_admin(
         }
         try AdminApi.load_config(cfg)
     } else if method == "PATCH" && path == "/config" {
-        let patch = std.json.decode<AdminConfigPatch>(body) catch { _ => {
+        let patch = std.json.decode<AdminConfigPatch>(body) catch { std.json.Bad { .. } => {
             m.reloaded(false, 0)
             json_reply(to, mut state, 400, bad)
             return

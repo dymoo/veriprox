@@ -3,7 +3,7 @@ namespace veriprox.bench
 /// Pure-Blood benchmark suite:
 /// - `--mode origin --port 9001`: multi-connection persistent keep-alive HTTP/1.1 origin returning `200 OK` `"ok"`
 /// - `--mode loadgen --target 127.0.0.1:8080 --host api.example.com --path /bench --concurrency 32 --duration 5`:
-///   multi-worker keep-alive load generator with exact streaming `sketch.Kll` p50/p95/p99 latency quantiles!
+///   multi-worker keep-alive load generator with approximate streaming `sketch.Kll` p50/p95/p99 latency quantiles!
 @derive(cli.Command)
 pub struct BenchArgs {
     @cli.Command(short: "m", help: "Mode: origin | loadgen", default: "loadgen")
@@ -85,14 +85,14 @@ priv fn run_origin(port: u16) needs { std.sys.Net, std.sys.Stdio, std.tasks.Task
         for _ in 0..64u64 {
             let t = fork {
                 while true {
-                    let fd = conn_ch.recv() catch { _ => break }
+                    let fd = conn_ch.recv() catch { std.sync.ChannelClosed {} => break }
                     serve_origin_conn(move fd)
                 }
             }
             workers.push_linear(move t)
         }
         while true {
-            let conn = std.sys.Net.accept(listener) catch { _ => break }
+            let conn = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
             match conn_ch.try_send(move conn) {
                 .Ok(()) => ()
                 .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
@@ -111,13 +111,14 @@ priv fn serve_origin_conn(move fd: std.os.Fd) needs { std.sys.Net } {
     defer std.sys.Net.close_quiet(move fd)
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
     while true {
-        let n = std.sys.Net.recv(fd, mut rx) catch { _ => return }
+        let n = std.sys.Net.recv(fd, mut rx) catch { std.sys.IoError { .. } => return }
         if n == 0 { return }
         // Count complete requests (`\r\n\r\n`) received in buffer and reply to each
+        if rx.len() > 65536 { return }
         let handled = count_head_ends(rx.view_of())
         if handled > 0 {
             for _ in 0..handled {
-                std.sys.Net.send(fd, ORIGIN_REPLY) catch { _ => return }
+                std.sys.Net.send(fd, ORIGIN_REPLY) catch { std.sys.IoError { .. } => return }
             }
             rx.clear()
         }
@@ -184,7 +185,7 @@ priv fn worker_loop(
     err_cnt: std.sync.Atomic<u64>,
     merged_kll: std.sync.Shared<std.sync.Mutex<sketch.Kll>>,
 ) needs { std.sys.Net } {
-    let local_kll = sketch.Kll.new(200u16, seed) catch { _ => return }
+    let .Ok(local_kll) = (try sketch.Kll.new(200u16, seed)) else { return }
     let local_ok: u64 = 0
     let local_err: u64 = 0
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
@@ -224,10 +225,11 @@ priv fn worker_loop(
         rx.clear()
         let got_ok: bool = false
         while true {
-            let n = std.sys.Net.recv(sock, mut rx) catch { _ => 0 }
+            let n = std.sys.Net.recv(sock, mut rx) catch { std.sys.IoError { .. } => 0 }
             if n == 0 { break }
-            if count_head_ends(rx.view_of()) > 0 {
-                got_ok = rx.len() >= 12 && rx.view_of()[9] == '2'
+            if rx.len() > 65536 { break }
+            if benchmark_reply(rx.view_of()) is .Some(ok) {
+                got_ok = ok
                 break
             }
         }
@@ -249,6 +251,28 @@ priv fn worker_loop(
     std.sync.Shared.with_mutex(merged_kll) { mut mk =>
         let _ = try mk.merge(local_kll)
     }
+}
+
+/// The benchmark origin always returns the two bytes "ok". Timing only
+/// the response headers gives the wrong latency for a fragmented response.
+priv fn benchmark_reply(raw: [u8]) -> Option<bool> {
+    if raw.len() < 12 { return .None }
+    if raw[9] != '2' || raw[10] != '0' || raw[11] != '0' { return .Some(false) }
+    for i in 0..raw.len() - 3 {
+        if raw[i] == '\r' && raw[i+1] == '\n' && raw[i+2] == '\r' && raw[i+3] == '\n' {
+            if raw.len() < i + 6 { return .None }
+            return .Some(raw.len() == i + 6 && raw[i+4] == 'o' && raw[i+5] == 'k')
+        }
+    }
+    .None
+}
+
+test "benchmark waits for the complete expected response" {
+    let raw = ORIGIN_REPLY
+    for i in 0..64 { assert benchmark_reply(raw[0..i]).is_none() }
+    assert benchmark_reply(raw) == .Some(true)
+    assert benchmark_reply(b"HTTP/1.1 502 Bad Gateway\r\n\r\n") == .Some(false)
+    assert benchmark_reply(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno") == .Some(false)
 }
 
 priv fn count_head_ends(raw: [u8]) -> u64 {

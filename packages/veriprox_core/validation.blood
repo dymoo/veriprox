@@ -62,12 +62,13 @@ pub fn valid_authority(s: str, require_port: bool) -> bool {
     for i in 0..port.len() {
         if port.byte(i) < '0' || port.byte(i) > '9' { return false }
     }
-    let n = std.num.parse_u64(port) catch { _ => return false }
+    let parsed: Option<u64> = try std.num.parse_u64(port)
+    let n = parsed ?? return false
     n > 0 && n <= 65535
 }
 
 pub fn is_loopback_socket(s: str) -> bool {
-    let a = std.sys.SocketAddr.parse(s) catch { _ => return false }
+    let a = std.sys.SocketAddr.parse(s) catch { std.Malformed { .. } => return false }
     match a.ip() {
         .V4(v4) => v4.bits() >> 24 == 127
         .V6(v6) => v6.hi == 0 && v6.lo == 1

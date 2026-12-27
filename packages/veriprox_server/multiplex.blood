@@ -133,7 +133,7 @@ pub fn Streams.dispatch(
 pub fn Streams.discard(mut s: Streams, key: StreamKey) {
     if s.reading.remove(key) is .Some(item) { s.buffered -= item.body.len() }
     let idx = s.find_pending(key) ?? return
-    let removed = s.pending.swap_remove(idx) catch { _ => return }
+    let removed = s.pending.swap_remove(idx) catch { std.NotFound {} => return }
     removed.close()
 }
 
@@ -160,7 +160,7 @@ priv fn stream_worker(
     let pool = StickyUpstreamConn.empty()
     defer pool.close()
     loop {
-        let job = jobs.recv() catch { _ => return }
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => return }
         if snapshot.refresh(traffic, rt) { pool.clear() }
         let StreamJob { key, sink, req, protocol } = job
         let to = Destination.Framed { key, sink }

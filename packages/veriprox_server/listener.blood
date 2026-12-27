@@ -56,7 +56,7 @@ priv fn accept_loop(
     let .Some(fd) = listener.socket else { return }
     while !traffic.draining.load(.Acquire) {
         if !veriprox.io.wait_listener(fd, 100) { continue }
-        let client = std.sys.Net.accept(fd) catch { _ => continue }
+        let client = std.sys.Net.accept(fd) catch { std.sys.IoError { .. } => continue }
         if traffic.open.fetch_add(1, .AcqRel) >= max_connections {
             let _ = traffic.open.fetch_sub(1, .AcqRel)
             std.sys.Net.close_quiet(move client)
@@ -78,7 +78,7 @@ priv fn proxy_worker(
     m: ProxyMetrics, identity: Option<ServerIdentity>, jobs: std.sync.Channel<StreamJob>, key: std.crypto.SipKey,
 ) needs { veriprox.io.Native, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Poll, AuditSink } {
     let ctx: Option<veriprox.io.TlsContext> = if identity is .Some(material) {
-        let tls = veriprox.io.TlsContext.server(material.cert, material.key) catch { _ => return }
+        let .Ok(tls) = (try veriprox.io.TlsContext.server(material.cert, material.key)) else { return }
         .Some(move tls)
     } else { .None }
     defer { if move ctx is .Some(tls) { tls.close() } }
@@ -92,11 +92,11 @@ priv fn run_worker(
     let snapshot = Snapshot.read(rt)
     let loaded: u64 = 1
     loop {
-        let incoming = queue.recv() catch { _ => return }
+        let incoming = queue.recv() catch { std.sync.ChannelClosed {} => return }
         defer { let _ = traffic.open.fetch_sub(1, .AcqRel) }
         let Accepted { fd, tls } = incoming
         if traffic.draining.load(.Acquire) { std.sys.Net.close_quiet(move fd); continue }
-        let stream = veriprox.io.Stream.take(move fd) catch { _ => continue }
+        let .Ok(stream) = (try veriprox.io.Stream.take(move fd)) else { continue }
         m.active_connections.inc()
         defer m.active_connections.dec()
         let hello = std.bytes.Bytes.new()
@@ -104,7 +104,7 @@ priv fn run_worker(
             let wanted = traffic.tls_epoch.load(.Acquire)
             if wanted != loaded {
                 let .Some(next) = traffic.tls_material.with { store => store.clone() } else { stream.close(); continue }
-                let replacement = veriprox.io.TlsContext.server(next.cert, next.key) catch { _ => { stream.close(); continue } }
+                let .Ok(replacement) = (try veriprox.io.TlsContext.server(next.cert, next.key)) else { stream.close(); continue }
                 let old = std.mem.replace(mut ctx, .Some(move replacement))
                 if move old is .Some(previous) { previous.close() }
                 loaded = wanted
@@ -180,7 +180,7 @@ pub fn run_server(cfg: veriprox.core.ProxyConfig, sip_key: std.crypto.SipKey, co
         if enable_h3 {
             let q = fork { serve_quic(cfg, identity, jobs, traffic, m, bound) }
             tasks.push_linear(move q)
-            started = bound.recv() catch { _ => false }
+            started = bound.recv() catch { std.sync.ChannelClosed {} => false }
             if !started { traffic.draining.store(true, .Release) }
         }
         if started { std.sys.Stdio.eprintln(r#"{"event":"listening","service":"veriprox"}"#) }
@@ -203,7 +203,7 @@ pub fn run_server(cfg: veriprox.core.ProxyConfig, sip_key: std.crypto.SipKey, co
         let logs = fork { send_logs(traffic, m, cfg.observability.loki_push_url) }
         let checked = std.sys.Clock.now()
         loop {
-            let event = std.sys.Signals.wait(signals, .Some(250000000)) catch { _ => break }
+            let event = std.sys.Signals.wait(signals, .Some(250000000)) catch { std.sys.IoError { .. } => break }
             if traffic.draining.load(.Acquire) || event is .Some(.Term) | .Some(.Int) { break }
             let now = std.sys.Clock.now()
             if (event is .Some(.Hup)) || now - checked >= 30000000000 {
