@@ -1,131 +1,172 @@
 #!/usr/bin/env bash
+# Reproducible local benchmark harness comparing Blood `veriprox` (WAF-off and WAF-on)
+# against `caddy` (when installed), using the pure-Blood `veriprox-bench` origin & loadgen.
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TMP_DIR="$(mktemp -d /tmp/veriprox-bench.XXXXXX)"
-trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$TMP_DIR"' EXIT
-
-VERIPROX="$ROOT_DIR/target/release/veriprox"
-LOADGEN="$ROOT_DIR/target/release/veriprox-loadgen"
-UPSTREAM="$ROOT_DIR/target/release/bench-upstream"
-
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export PATH="$HOME/.blood/bin:$PATH"
 CONCURRENCY="${CONCURRENCY:-32}"
 DURATION="${DURATION:-5}"
 
-"$UPSTREAM" --gen-cert "$TMP_DIR/cert.pem" "$TMP_DIR/key.pem"
+TMPDIR_BENCH="$(mktemp -d /tmp/veriprox-blood-bench.XXXXXX)"
+PIDS=()
+cleanup() {
+  for p in "${PIDS[@]:-}"; do
+    kill "$p" 2>/dev/null || true
+  done
+  rm -rf "$TMPDIR_BENCH"
+}
+trap cleanup EXIT
 
-# Start fast keep-alive upstream origin
-"$UPSTREAM" 127.0.0.1:19080 &
-UP_PID=$!
-sleep 0.3
+rss_mib() {
+  local pid="$1"
+  if [ -r "/proc/$pid/status" ]; then
+    awk '/^VmRSS:/ { printf "%.2f", $2 / 1024.0 }' "/proc/$pid/status"
+  else
+    echo "n/a"
+  fi
+}
 
-run_veriprox_suite() {
-  local label="$1"
-  local waf_enabled="$2"
-  local cfg_path="$TMP_DIR/veriprox-${label}.json"
-  cat > "$cfg_path" <<EOF
+wait_tcp() {
+  local port="$1"
+  for _ in $(seq 1 50); do
+    if (echo >/dev/tcp/127.0.0.1/"$port") 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "ERROR: port $port did not open" >&2
+  return 1
+}
+
+if [ ! -x "$ROOT/veriprox" ] || [ ! -x "$ROOT/veriprox-bench" ]; then
+  echo "Building release Blood binaries..."
+  (cd "$ROOT" && blood build veriprox.server.main -o ./veriprox && blood build veriprox.bench.main -o ./veriprox-bench)
+fi
+
+# 1. Start pure-Blood keep-alive origin on :19001
+"$ROOT/veriprox-bench" --mode origin --port 19001 >/dev/null 2>&1 &
+ORIGIN_PID=$!
+PIDS+=("$ORIGIN_PID")
+wait_tcp 19001
+
+# Config A: veriprox WAF-off (access logs off for apples-to-apples throughput)
+cat >"$TMPDIR_BENCH/waf_off.json" <<'EOF'
 {
   "version": "v1",
   "listeners": {
     "http": "127.0.0.1:18080",
-    "https": {
-      "listen": "127.0.0.1:18443",
-      "enable_http3": true,
-      "quic_listen": "127.0.0.1:18443",
-      "alt_svc_max_age": 3600,
-      "cert_pem_path": "$TMP_DIR/cert.pem",
-      "key_pem_path": "$TMP_DIR/key.pem",
-      "self_signed_dev": false
-    },
-    "admin": "127.0.0.1:12019"
+    "admin": "127.0.0.1:12019",
+    "metrics": "127.0.0.1:12020"
   },
   "limits": {
-    "max_keepalive_requests": 1000000
+    "max_header_bytes": 16384,
+    "max_header_count": 64,
+    "max_request_line_bytes": 8192,
+    "max_body_bytes": 2097152,
+    "max_chunk_size": 1048576,
+    "max_keepalive_requests": 1000000,
+    "max_connections": 64
   },
-  "waf": {
-    "enabled": ${waf_enabled},
-    "default_action": "block"
-  },
+  "waf": { "enabled": false },
+  "observability": { "emit_access_logs": false },
   "routes": [
     {
       "id": "bench",
-      "hosts": ["app.example.com"],
+      "hosts": ["api.example.com", "127.0.0.1", "localhost"],
       "path_prefixes": ["/"],
       "gate": { "type": "public" },
-      "require_host_eq_sni": true,
+      "require_host_eq_sni": false,
       "scrub_identity_headers": true,
-      "upstream": {
-        "endpoints": ["127.0.0.1:19080"],
-        "keepalive": true,
-        "response_header_timeout_ms": 5000
-      }
+      "waf": { "enabled": false, "mode": "allow" },
+      "upstream": { "endpoints": ["127.0.0.1:19001"], "keepalive": true }
     }
   ]
 }
 EOF
 
-  RUST_LOG=error "$VERIPROX" --config "$cfg_path" >/dev/null 2>&1 &
-  local pid=$!
-  sleep 0.5
-
-  echo "=== veriprox (${label}) HTTP/1.1 ==="
-  "$LOADGEN" --proto h1 --addr 127.0.0.1:18080 --host app.example.com --path /ping --concurrency "$CONCURRENCY" --duration-secs "$DURATION" --pid "$pid"
-
-  echo "=== veriprox (${label}) HTTP/2 (TLS) ==="
-  "$LOADGEN" --proto h2 --addr 127.0.0.1:18443 --host app.example.com --path /ping --ca-cert "$TMP_DIR/cert.pem" --concurrency "$CONCURRENCY" --duration-secs "$DURATION" --pid "$pid"
-
-  echo "=== veriprox (${label}) HTTP/3 (QUIC) ==="
-  "$LOADGEN" --proto h3 --addr 127.0.0.1:18443 --host app.example.com --path /ping --ca-cert "$TMP_DIR/cert.pem" --concurrency "$CONCURRENCY" --duration-secs "$DURATION" --pid "$pid"
-
-  kill "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
-  sleep 0.3
-}
-
-run_caddy_suite() {
-  if ! command -v caddy >/dev/null 2>&1; then
-    echo "caddy not installed; skipping Caddy comparison"
-    return
-  fi
-
-  local caddyfile="$TMP_DIR/Caddyfile"
-  cat > "$caddyfile" <<EOF
+# Config B: veriprox WAF-on (full Day-0 O(n) WAF active)
+cat >"$TMPDIR_BENCH/waf_on.json" <<'EOF'
 {
-  admin off
-  auto_https off
-  servers {
-    protocols h1 h2 h3
-  }
-}
-
-http://127.0.0.1:18081 {
-  reverse_proxy 127.0.0.1:19080
-}
-
-https://app.example.com:18444 {
-  bind 127.0.0.1
-  tls $TMP_DIR/cert.pem $TMP_DIR/key.pem
-  reverse_proxy 127.0.0.1:19080
+  "version": "v1",
+  "listeners": {
+    "http": "127.0.0.1:18081",
+    "admin": "127.0.0.1:12029",
+    "metrics": "127.0.0.1:12030"
+  },
+  "limits": {
+    "max_header_bytes": 16384,
+    "max_header_count": 64,
+    "max_request_line_bytes": 8192,
+    "max_body_bytes": 2097152,
+    "max_chunk_size": 1048576,
+    "max_keepalive_requests": 1000000,
+    "max_connections": 64
+  },
+  "waf": { "enabled": true, "default_action": "block" },
+  "observability": { "emit_access_logs": false },
+  "routes": [
+    {
+      "id": "bench",
+      "hosts": ["api.example.com", "127.0.0.1", "localhost"],
+      "path_prefixes": ["/"],
+      "gate": { "type": "public" },
+      "require_host_eq_sni": false,
+      "scrub_identity_headers": true,
+      "waf": { "enabled": true, "mode": "block" },
+      "upstream": { "endpoints": ["127.0.0.1:19001"], "keepalive": true }
+    }
+  ]
 }
 EOF
 
-  caddy run --config "$caddyfile" --adapter caddyfile >/dev/null 2>&1 &
-  local pid=$!
-  sleep 0.7
+echo "=== Live Smoke Check (WAF-on proxy + Admin API + Metrics) ==="
+"$ROOT/veriprox" --config "$TMPDIR_BENCH/waf_on.json" --serve >/dev/null 2>&1 &
+VP_ON_PID=$!
+PIDS+=("$VP_ON_PID")
+wait_tcp 18081
+wait_tcp 12029
+wait_tcp 12030
 
-  echo "=== caddy v2.11.9 HTTP/1.1 ==="
-  "$LOADGEN" --proto h1 --addr 127.0.0.1:18081 --host app.example.com --path /ping --concurrency "$CONCURRENCY" --duration-secs "$DURATION" --pid "$pid"
+echo "Proxy 200 OK: $(curl -sS -H 'Host: api.example.com' http://127.0.0.1:18081/bench)"
+echo "Proxy SQLi status: $(curl -sS -o /dev/null -w '%{http_code}' -H 'Host: api.example.com' 'http://127.0.0.1:18081/bench?q=%27%20OR%20%271%27=%271')"
+echo "Admin /health: $(curl -sS http://127.0.0.1:12029/health)"
+echo "Metrics head:"
+curl -sS http://127.0.0.1:12030/metrics | grep -E '^veriprox_(requests_total|waf_decisions_total)' | head -n 6
 
-  echo "=== caddy v2.11.9 HTTP/2 (TLS) ==="
-  "$LOADGEN" --proto h2 --addr 127.0.0.1:18444 --host app.example.com --path /ping --ca-cert "$TMP_DIR/cert.pem" --concurrency "$CONCURRENCY" --duration-secs "$DURATION" --pid "$pid"
+echo ""
+echo "=== Benchmark 1: Blood veriprox (WAF-on), c=$CONCURRENCY, d=${DURATION}s ==="
+"$ROOT/veriprox-bench" --mode loadgen --target 127.0.0.1:18081 --host api.example.com --path /bench -c "$CONCURRENCY" -d "$DURATION"
+echo "veriprox (WAF-on) RSS MiB: $(rss_mib "$VP_ON_PID")"
+kill "$VP_ON_PID" 2>/dev/null || true
 
-  echo "=== caddy v2.11.9 HTTP/3 (QUIC) ==="
-  "$LOADGEN" --proto h3 --addr 127.0.0.1:18444 --host app.example.com --path /ping --ca-cert "$TMP_DIR/cert.pem" --concurrency "$CONCURRENCY" --duration-secs "$DURATION" --pid "$pid"
+echo ""
+echo "=== Benchmark 2: Blood veriprox (WAF-off), c=$CONCURRENCY, d=${DURATION}s ==="
+"$ROOT/veriprox" --config "$TMPDIR_BENCH/waf_off.json" --serve >/dev/null 2>&1 &
+VP_OFF_PID=$!
+PIDS+=("$VP_OFF_PID")
+wait_tcp 18080
+"$ROOT/veriprox-bench" --mode loadgen --target 127.0.0.1:18080 --host api.example.com --path /bench -c "$CONCURRENCY" -d "$DURATION"
+echo "veriprox (WAF-off) RSS MiB: $(rss_mib "$VP_OFF_PID")"
+kill "$VP_OFF_PID" 2>/dev/null || true
 
-  kill "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
+if command -v caddy >/dev/null 2>&1; then
+  echo ""
+  echo "=== Benchmark 3: $(caddy version), c=$CONCURRENCY, d=${DURATION}s ==="
+  cat >"$TMPDIR_BENCH/Caddyfile" <<'EOF'
+{
+  admin off
+  auto_https off
 }
-
-run_veriprox_suite "waf-off" "false"
-run_veriprox_suite "waf-on" "true"
-run_caddy_suite
+:18082 {
+  reverse_proxy 127.0.0.1:19001
+}
+EOF
+  caddy run --config "$TMPDIR_BENCH/Caddyfile" --adapter caddyfile >/dev/null 2>&1 &
+  CADDY_PID=$!
+  PIDS+=("$CADDY_PID")
+  wait_tcp 18082
+  "$ROOT/veriprox-bench" --mode loadgen --target 127.0.0.1:18082 --host api.example.com --path /bench -c "$CONCURRENCY" -d "$DURATION"
+  echo "caddy RSS MiB: $(rss_mib "$CADDY_PID")"
+  kill "$CADDY_PID" 2>/dev/null || true
+fi
