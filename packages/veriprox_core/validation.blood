@@ -1,0 +1,245 @@
+namespace veriprox.core
+
+/// Both the original flat pin fields and the nested v1 mTLS object select
+/// the same transport. A partial or mixed pin set is a configuration error.
+pub fn UpstreamConfig.tls_identity(up: UpstreamConfig) -> Option<UpstreamMtlsConfig> {
+    if up.mtls is .Some(pin) { return .Some(pin.clone()) }
+    let name = up.expected_sni ?? return .None
+    let ca = up.pinned_ca_pem_path ?? return .None
+    let cert = up.client_cert_pem_path ?? return .None
+    let key = up.client_key_pem_path ?? return .None
+    .Some(UpstreamMtlsConfig {
+        server_name: name.clone(), server_ca_pem_path: ca.clone(),
+        client_cert_pem_path: cert.clone(), client_key_pem_path: key.clone(),
+    })
+}
+
+pub fn UpstreamConfig.health_policy(up: UpstreamConfig) -> UpstreamHealthConfig {
+    up.health.clone() ?? UpstreamHealthConfig { health_uri: up.health_check_path.clone() }
+}
+
+priv fn issue(mut out: Vec<ValidationIssue>, path: str, code: str, message: str) {
+    out.push(ValidationIssue { path: path.clone(), code: code.clone(), message: message.clone() })
+}
+
+pub fn valid_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_http_tchar(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn valid_header_value(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < 32 && b != '\t') || b == 127 { return false }
+    }
+    true
+}
+
+pub fn valid_dns_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 253 { return false }
+    for label in s.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if !is_ascii_alnum(b) && b != '-' { return false }
+        }
+    }
+    true
+}
+
+pub fn valid_authority(s: str, require_port: bool) -> bool {
+    if s.is_empty() || s.len() > 260 || s != s.trim() { return false }
+    let host = strip_host_port(s)
+    if host.starts_with("[") {
+        if !host.ends_with("]") || (try std.sys.Ipv6Addr.parse(host[1..host.len() - 1])).is_err() { return false }
+    } else if !valid_dns_name(host) { return false }
+    if host.len() == s.len() { return !require_port }
+    if s.byte(host.len()) != ':' { return false }
+    let port = s[host.len() + 1..]
+    for i in 0..port.len() {
+        if port.byte(i) < '0' || port.byte(i) > '9' { return false }
+    }
+    let n = std.num.parse_u64(port) catch { _ => return false }
+    n > 0 && n <= 65535
+}
+
+pub fn is_loopback_socket(s: str) -> bool {
+    let a = std.sys.SocketAddr.parse(s) catch { _ => return false }
+    match a.ip() {
+        .V4(v4) => v4.bits() >> 24 == 127
+        .V6(v6) => v6.hi == 0 && v6.lo == 1
+    }
+}
+
+priv fn validate_listener(addr: Option<str>, path: str, mut out: Vec<ValidationIssue>) {
+    if addr is .Some(s) {
+        let valid = match try std.sys.SocketAddr.parse(s) {
+            .Ok(a) => a.port() != 0
+            .Err(_) => false
+        }
+        if !valid { issue(mut out, path, "invalid_listener", "Use an IP address and a nonzero port") }
+    }
+}
+
+priv fn validate_runtime_settings(cfg: ProxyConfig, mut out: Vec<ValidationIssue>) {
+    let ls = cfg.listeners
+    validate_listener(ls.http, "$.listeners.http", mut out)
+    validate_listener(ls.admin, "$.listeners.admin", mut out)
+    validate_listener(ls.metrics, "$.listeners.metrics", mut out)
+    if ls.admin is .Some(addr) {
+        if !is_loopback_socket(addr) {
+            issue(mut out, "$.listeners.admin", "admin_not_loopback", "Bind the admin API to loopback")
+        }
+    }
+    if ls.https is .Some(tls) {
+        validate_listener(.Some(tls.listen.clone()), "$.listeners.https.listen", mut out)
+        validate_listener(tls.quic_listen, "$.listeners.https.quic_listen", mut out)
+        let has_pair = tls.cert_pem_path.is_some() && tls.key_pem_path.is_some()
+        if !has_pair && (tls.cert_pem_path.is_some() || tls.key_pem_path.is_some() || !tls.self_signed_dev
+            || !is_loopback_socket(tls.listen) || !is_loopback_socket(tls.quic_listen ?? tls.listen))
+        {
+            issue(mut out, "$.listeners.https", "tls_identity_required", "Supply both certificate and key files. Development certificates require loopback")
+        }
+    }
+    let l = cfg.limits
+    if l.max_connections > 65536 || l.max_body_bytes > 268435456 || l.max_chunk_size == 0
+        || l.max_chunk_size > 268435456 || l.max_keepalive_requests == 0
+        || l.header_timeout_ms == 0 || l.header_timeout_ms > 3600000
+        || l.body_timeout_ms == 0 || l.body_timeout_ms > 3600000
+        || l.idle_timeout_ms == 0 || l.idle_timeout_ms > 86400000
+        || cfg.observability.graceful_shutdown_secs > 3600
+    {
+        issue(mut out, "$.limits", "limit_out_of_range", "Check connection, body, chunk, keep-alive and timeout limits")
+    }
+    if cfg.waf.max_behavior_entries > 1_048_576 || cfg.waf.max_trace_entries > 65536 || cfg.waf.abort_threshold > 1000 {
+        issue(mut out, "$.waf", "limit_out_of_range", "Check behavior, trace and score bounds")
+    }
+    if cfg.observability.loki_push_url is .Some(url) {
+        if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains("@") || !valid_header_value(url) {
+            issue(mut out, "$.observability.loki_push_url", "invalid_url", "Expected HTTP(S) URL without credentials")
+        }
+    }
+}
+
+priv fn validate_route_fields(r: RouteConfig, p: str, mut out: Vec<ValidationIssue>) {
+    if r.id.len() > 128 || !valid_header_value(r.id) {
+        issue(mut out, "$p.id", "invalid_id", "Use a short printable route ID")
+    }
+    for name in r.hosts {
+        let ok = if name.starts_with("*.") { valid_dns_name(name[2..]) } else { valid_authority(name, false) }
+        if !ok { issue(mut out, "$p.hosts", "invalid_host", "Expected a host or single-label wildcard") }
+    }
+    for paths in [r.path_prefixes.clone(), r.exact_paths.clone(), r.deny_paths.clone()] {
+        for path in paths {
+            let valid = match try canonicalize_target(path) {
+                .Ok(c) => c.path == path && !path.contains("?") && !path.contains("#")
+                .Err(_) => false
+            }
+            if !valid { issue(mut out, p, "invalid_path", "Use a canonical absolute path without a query") }
+        }
+    }
+    for method in r.methods {
+        if !valid_token(method) { issue(mut out, "$p.methods", "invalid_method", "Expected an HTTP token") }
+    }
+    if r.gate.r#type == "access_gated" {
+        if r.gate.team_name is .Some(name) {
+            if !valid_dns_name(name) || name.contains(".") || r.gate.aud_tags.contains("") {
+                issue(mut out, "$p.gate", "invalid_access", "Use one team label and nonempty Access audiences")
+            }
+        }
+    }
+    if r.waf is .Some(w) {
+        if w.schema is .Some(schema) {
+            schema.query_param_types.for_each { key, kind =>
+                if key.is_empty() || !(kind == "string" || kind == "bool" || kind == "int" || kind == "uuid" || kind == "alphanumeric") {
+                    issue(mut out, "$p.waf.schema.query_param_types", "invalid_param_type", "Unknown query parameter type or empty name")
+                }
+            }
+        }
+    }
+    if r.swarm is .Some(sw) {
+        if sw.window_secs > 86400 || sw.tarpit_delay_ms > 30000 || sw.global_anomaly_error_ratio_pct > 100
+            || sw.principal_budget_per_window > 1000000000 || sw.request_cost > 1000000000
+        {
+            issue(mut out, "$p.swarm", "invalid_swarm_limits", "Check cost, budget, window, anomaly and delay bounds")
+        }
+        if sw.mcp.is_some() && (r.mcp.is_some() || !sw.enabled) {
+            issue(mut out, "$p.swarm.mcp", "ambiguous_mcp", "Use the route MCP policy or a single policy inside an enabled swarm")
+        }
+    }
+    if r.redirect is .Some(rd) {
+        if !valid_header_value(rd.target) || rd.target.starts_with("//") || rd.target.contains(r"\") {
+            issue(mut out, "$p.redirect", "invalid_redirect", "Invalid redirect target")
+        }
+    }
+    for h in r.response_headers {
+        if !valid_injected_header(h) {
+            issue(mut out, "$p.response_headers", "invalid_header", "Invalid or reserved response header")
+        }
+    }
+    if r.upstream is .Some(up) {
+        validate_upstream(up, "$p.upstream", mut out)
+    }
+}
+
+pub fn hop_header(name: str) -> bool {
+    eq_ascii_icase(name, "connection") || eq_ascii_icase(name, "keep-alive")
+        || eq_ascii_icase(name, "te") || eq_ascii_icase(name, "trailer")
+        || eq_ascii_icase(name, "transfer-encoding") || eq_ascii_icase(name, "upgrade")
+        || eq_ascii_icase(name, "proxy-authorization") || eq_ascii_icase(name, "proxy-authenticate")
+        || eq_ascii_icase(name, "proxy-connection")
+}
+
+priv fn valid_injected_header(h: HeaderPair) -> bool {
+    valid_token(h.name) && valid_header_value(h.value) && !hop_header(h.name)
+        && !eq_ascii_icase(h.name, "content-length") && !eq_ascii_icase(h.name, "host")
+}
+
+priv fn validate_upstream(up: UpstreamConfig, p: str, mut out: Vec<ValidationIssue>) {
+    for ep in up.endpoints {
+        if !valid_authority(ep, true) { issue(mut out, "$p.endpoints", "invalid_endpoint", "Expected a host and port") }
+    }
+    let flat = up.expected_sni.is_some() || up.pinned_ca_pem_path.is_some() || up.client_cert_pem_path.is_some() || up.client_key_pem_path.is_some()
+    if flat && (up.mtls.is_some() || up.tls_identity().is_none()) {
+        issue(mut out, "$p.mtls", "incomplete_client_identity", "Specify one complete set of mTLS fields")
+    }
+    if up.tls_identity() is .Some(pin) {
+        if !valid_dns_name(pin.server_name) || pin.server_ca_pem_path.is_empty() || pin.client_cert_pem_path.is_empty()
+            || pin.client_key_pem_path.is_empty() || !pin.require_exact_san || !pin.enforce_host_eq_sni
+            || !eq_ascii_icase(up.override_host ?? pin.server_name, pin.server_name)
+        {
+            issue(mut out, "$p.mtls", "invalid_pin", "Pinned origins require exact SAN, matching Host and all certificate paths")
+        }
+    }
+    if up.override_host is .Some(h) {
+        if !valid_authority(h, false) { issue(mut out, "$p.override_host", "invalid_host", "Invalid origin host") }
+    }
+    if up.preserve_original_host_header is .Some(h) {
+        if !starts_with_ascii_icase(h, "x-") || !valid_token(h) || is_sensitive_header(h, []) || is_identity_header(h) {
+            issue(mut out, "$p.preserve_original_host_header", "invalid_header", "Use a dedicated custom X- header")
+        }
+    }
+    for h in up.request_headers {
+        if !valid_injected_header(h) || is_identity_header(h.name) || is_sensitive_header(h.name, []) {
+            issue(mut out, "$p.request_headers", "invalid_header", "Invalid or reserved request header")
+        }
+    }
+    let hc = up.health_policy()
+    if up.response_header_timeout_ms == 0 || up.response_header_timeout_ms > 3600000
+        || hc.health_interval_secs == 0 || hc.health_interval_secs > 86400 || hc.fail_duration_secs > 86400
+        || (up.health.is_some() && up.health_check_path.is_some())
+    {
+        issue(mut out, p, "invalid_timing", "Check response timeout, health settings and probe interval")
+    }
+    if hc.health_uri is .Some(path) {
+        if (try canonicalize_target(path)).is_err() || path.contains(" ") {
+            issue(mut out, "$p.health.health_uri", "invalid_probe", "Invalid probe URI")
+        }
+    }
+    if hc.sticky_cookie is .Some(name) {
+        if !valid_token(name) { issue(mut out, "$p.health.sticky_cookie", "invalid_cookie", "Invalid cookie name") }
+    }
+}

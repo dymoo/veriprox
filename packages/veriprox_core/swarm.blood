@@ -106,11 +106,19 @@ pub fn inspect_mcp_jsonrpc(body: [u8], policy: McpPolicyConfig) -> McpInspection
         return .Blocked { reason: "mcp payload exceeds max_body_bytes" }
     }
 
+    if policy.max_prompt_bytes is .Some(cap) {
+        if body.len() > cap { return .Blocked { reason: "mcp payload exceeds max_prompt_bytes" } }
+    }
     let req_view = match try jsonrpc.parse_request_view(body) {
         .Ok(rv) => rv
         .Err(_) => return .Blocked { reason: "malformed JSON-RPC 2.0 MCP envelope" }
     }
-    let method_str = (try std.text.from_utf8_slice(req_view.method_raw)).ok() ?? ""
+    let method_str = req_view.method_str() catch {
+        _ => return .Blocked { reason: "invalid mcp method" }
+    }
+    if !policy.allowed_jsonrpc_methods.is_empty() && !policy.allowed_jsonrpc_methods.contains(method_str) {
+        return .Blocked { reason: "mcp method is not allowed" }
+    }
 
     if method_str == "tools/call" {
         if !req_view.has_params || req_view.params_raw.len() == 0 {
@@ -261,14 +269,14 @@ pub fn SwarmShield.release_and_charge(
     status: u16,
     extra_upstream_cost: u64,
 ) {
+    if !slot_held { return }
     if status >= 400 {
         sh.total_errors += 1
     }
     if extra_upstream_cost > 0 {
         let (ph1, ph2) = blake3_hash_pair("veriprox.swarm.principal", principal)
-        sh.cost_sketch.add_conservative_hash(ph1, ph2, extra_upstream_cost)
+        sh.cost_sketch.add_conservative_hash(ph1, ph2, std.num.min(extra_upstream_cost, 1_000_000_000))
     }
-    if !slot_held { return }
 
     let cur_route = sh.route_in_flight.get_cloned_str(route_id) ?? 0
     if cur_route > 1 {
@@ -359,5 +367,3 @@ priv fn bucket_ip_subnet(peer_ip: str) -> str {
         }
     }
 }
-
-

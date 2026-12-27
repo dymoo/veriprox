@@ -148,7 +148,7 @@ test "zero-socket proxy E2E: header scrubbing, log redaction, healthcheck suppre
         // 3. SQLi attack MUST be blocked by Day-0 WAF with 403 and NEVER reach upstream
         let req_sqli = veriprox.core.IncomingRequest {
             method: "GET",
-            raw_target: "/api/items?q=' OR '1'='1",
+            raw_target: "/api/items?q=' OR '1'='1".replace(" ", "%20"),
             version_minor: 1,
             host: "api.example.com",
             headers: [veriprox.core.HeaderPair { name: "Host", value: "api.example.com" }],

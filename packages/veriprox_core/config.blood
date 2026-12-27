@@ -3,6 +3,7 @@ namespace veriprox.core
 /// Canonical, agent-friendly JSON configuration for `veriprox`.
 /// Mirrors `examples/standalone.json` and K8s CRD compiler output.
 @derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct ProxyConfig {
     pub version: str = "v1"
     pub listeners: ListenersConfig = ListenersConfig {}
@@ -16,6 +17,7 @@ pub struct ProxyConfig {
 }
 
 @derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct ListenersConfig {
     pub http: Option<str> = .Some("127.0.0.1:8080")
     pub https: Option<HttpsConfig> = .None
@@ -24,6 +26,7 @@ pub struct ListenersConfig {
 }
 
 @derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct HttpsConfig {
     pub listen: str = "127.0.0.1:8443"
     pub enable_http3: bool = false
@@ -35,6 +38,7 @@ pub struct HttpsConfig {
 }
 
 @derive(Copy, std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct LimitsConfig {
     pub max_header_bytes: u64 = 16384
     pub max_header_count: u64 = 64
@@ -43,9 +47,14 @@ pub struct LimitsConfig {
     pub max_chunk_size: u64 = 1048576
     pub max_keepalive_requests: u64 = 1000
     pub max_connections: u64 = 4096
+    pub header_timeout_ms: u64 = 10000
+    pub idle_timeout_ms: u64 = 60000
+    pub body_timeout_ms: u64 = 30000
+    pub max_tarpits: u64 = 8
 }
 
 @derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct TrustConfig {
     pub owner_cidrs: Vec<str> = ["127.0.0.1/32", "::1/128"]
     pub internal_cidrs: Vec<str> = ["127.0.0.1/32", "::1/128", "10.0.0.0/8"]
@@ -63,6 +72,7 @@ pub struct TrustConfig {
 }
 
 @derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct AcmeConfig {
     pub provider: str = "cloudflare_dns01"
     pub email: str = ""
@@ -73,17 +83,20 @@ pub struct AcmeConfig {
 }
 
 @derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct TunnelConfig {
     pub name: str
     pub tunnel_id: str
     pub account_tag: str = ""
     pub tunnel_secret_env: str = "CLOUDFLARE_TUNNEL_SECRET"
     pub transport: str = "quic"
+    pub edge_addrs: Vec<str> = []
     pub ha_connections: u64 = 4
     pub private_hostnames: Vec<str> = []
 }
 
 @derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct WafGlobalConfig {
     pub enabled: bool = true
     pub default_action: str = "block"
@@ -96,6 +109,7 @@ pub struct WafGlobalConfig {
 }
 
 @derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct ObservabilityConfig {
     pub metrics_allowed_cidrs: Vec<str> = ["127.0.0.1/32", "::1/128", "10.0.0.0/8"]
     pub emit_access_logs: bool = true
@@ -106,6 +120,7 @@ pub struct ObservabilityConfig {
 
 /// Gate descriptor in JSON (`type` = `"public" | "owner_only" | "internal_only" | "tunnel_only" | "access_gated"`).
 @derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct SecurityGateConfig {
     pub r#type: str = "owner_only"
     pub team_name: Option<str> = .None
@@ -114,6 +129,7 @@ pub struct SecurityGateConfig {
 }
 
 @derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct JsonSchemaConfig {
     pub allowed_content_types: Vec<str> = []
     pub max_json_depth: u64 = 16
@@ -122,9 +138,11 @@ pub struct JsonSchemaConfig {
     pub block_proto_pollution: bool = true
     pub reject_duplicate_query_params: bool = true
     pub required_headers: Vec<str> = []
+    pub query_param_types: Map<str, str> = Map.new()
 }
 
 @derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct RouteWafConfig {
     pub enabled: bool = true
     pub mode: str = "block"
@@ -132,14 +150,18 @@ pub struct RouteWafConfig {
 }
 
 @derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct McpPolicyConfig {
     pub enabled: bool = false
+    pub allowed_jsonrpc_methods: Vec<str> = []
+    pub max_prompt_bytes: Option<u64> = .None
     pub allowed_tools: Vec<str> = []
     pub denied_tools: Vec<str> = []
     pub max_body_bytes: u64 = 262144
 }
 
 @derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct SwarmConfig {
     pub enabled: bool = false
     pub max_in_flight: u64 = 64
@@ -156,7 +178,40 @@ pub struct SwarmConfig {
 }
 
 @derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct UpstreamHealthConfig {
+    pub health_uri: Option<str> = .None
+    pub health_interval_secs: u64 = 15
+    pub fail_duration_secs: u64 = 30
+    pub sticky_cookie: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct UpstreamMtlsConfig {
+    pub server_name: str
+    pub server_ca_pem_path: str
+    pub client_cert_pem_path: str
+    pub client_key_pem_path: str
+    pub require_exact_san: bool = true
+    pub enforce_host_eq_sni: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct LogPolicyConfig {
+    pub enabled: bool = true
+    pub drop_healthcheck_2xx: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct UpstreamConfig {
+    pub health: Option<UpstreamHealthConfig> = .None
+    pub mtls: Option<UpstreamMtlsConfig> = .None
+    pub override_host: Option<str> = .None
+    pub preserve_original_host_header: Option<str> = .None
+    pub request_headers: Vec<HeaderPair> = []
     pub endpoints: Vec<str> = []
     pub keepalive: bool = true
     pub flush_immediately: bool = false
@@ -169,6 +224,7 @@ pub struct UpstreamConfig {
 }
 
 @derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct RedirectConfig {
     pub status: u16 = 301
     pub target: str
@@ -176,10 +232,14 @@ pub struct RedirectConfig {
 }
 
 @derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
 pub struct RouteConfig {
     pub id: str
     pub hosts: Vec<str> = []
-    pub path_prefixes: Vec<str> = ["/"]
+    pub path_prefixes: Vec<str> = []
+    pub exact_paths: Vec<str> = []
+    pub log_policy: Option<LogPolicyConfig> = .None
+    pub mcp: Option<McpPolicyConfig> = .None
     pub deny_paths: Vec<str> = []
     pub methods: Vec<str> = []
     pub gate: SecurityGateConfig = SecurityGateConfig {}
@@ -220,7 +280,13 @@ pub struct ValidationReport {
 
 /// Parse canonical JSON into a `ProxyConfig`.
 pub fn parse_config_json(text: str) -> ProxyConfig fails { std.json.Bad } {
-    std.json.decode<ProxyConfig>(text)?
+    // Accept the archived v1 string-map spelling of response headers. The
+    // current ordered list also permits repeated response fields.
+    std.json.decode<ProxyConfig>(text) catch { original => {
+            let normalized = normalize_v1_headers(text) catch { _ => fail original }
+            std.json.decode<ProxyConfig>(normalized) catch { _ => fail original }
+        }
+    }
 }
 
 /// Strict validation of a `ProxyConfig` returning all machine-readable issues.
@@ -265,6 +331,8 @@ pub fn validate_config(cfg: ProxyConfig) -> ValidationReport {
             message: "max_connections must be >= 1",
         })
     }
+
+    validate_runtime_settings(cfg, mut issues)
 
     // Validate all CIDR lists via `trie.IpNet.parse`
     validate_cidr_list("$.trust.owner_cidrs", cfg.trust.owner_cidrs, mut issues)
@@ -325,18 +393,7 @@ pub fn validate_config(cfg: ProxyConfig) -> ValidationReport {
         if r.hosts.is_empty() {
             issues.push(ValidationIssue { path: "$p.hosts", code: "empty_hosts", message: "route must specify at least one host" })
         }
-        if r.path_prefixes.is_empty() {
-            issues.push(ValidationIssue { path: "$p.path_prefixes", code: "empty_path_prefixes", message: "route must specify at least one path_prefix" })
-        }
-        for j in 0..r.path_prefixes.len() {
-            if !r.path_prefixes[j].starts_with("/") {
-                issues.push(ValidationIssue {
-                    path: "$p.path_prefixes[$j]",
-                    code: "invalid_path_prefix",
-                    message: "path prefix must start with '/'",
-                })
-            }
-        }
+        validate_route_fields(r, p, mut issues)
 
         // Gate validation + fail-closed never_public_hosts check
         let gt = r.gate.r#type
@@ -368,6 +425,7 @@ pub fn validate_config(cfg: ProxyConfig) -> ValidationReport {
             }
         }
         if gt == "public" {
+            // Evaluate wildcard restrictions again against the concrete host at request time.
             for j in 0..r.hosts.len() {
                 if matches_never_public(r.hosts[j], cfg.trust.never_public_hosts) {
                     issues.push(ValidationIssue {
@@ -581,4 +639,22 @@ priv fn matches_never_public(host: str, patterns: Vec<str>) -> bool {
         }
     }
     false
+}
+
+priv fn normalize_v1_headers(text: str) -> str fails { std.json.Bad } {
+    let root = std.json.decode<Map<str, std.json.Value>>(text)?
+    let .Some(routes) = root.remove("routes") else { return text.clone() }
+    let items = std.json.decode<Vec<Map<str, std.json.Value>>>(std.json.encode(routes))?
+    for route in mut items {
+        if route.remove("response_headers") is .Some(raw) {
+            if raw is .Object { .. } {
+                let fields = std.json.decode<Map<str, str>>(std.json.encode(raw))?
+                let headers: Vec<HeaderPair> = []
+                fields.for_each { name, value => headers.push(HeaderPair { name: name.clone(), value: value.clone() }) }
+                route.insert("response_headers", std.json.decode<std.json.Value>(std.json.encode(headers))?)
+            } else { route.insert("response_headers", raw) }
+        }
+    }
+    root.insert("routes", std.json.decode<std.json.Value>(std.json.encode(items))?)
+    std.json.encode(root)
 }

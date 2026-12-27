@@ -143,7 +143,7 @@ pub fn parse_http1_head(raw: [u8], limits: LimitsConfig) -> ParsedHttp1Request f
 
         if eq_ascii_icase(name_str, "host") {
             if host_value.is_some() { fail .DuplicateHost }
-            if val_str.is_empty() { fail .MalformedHeader }
+            if !valid_authority(val_str, false) { fail .MalformedHeader }
             host_value = .Some(val_str.clone())
         } else if eq_ascii_icase(name_str, "content-length") {
             let parsed_cl = parse_strict_content_length(val_str)?
@@ -207,47 +207,102 @@ pub fn parse_http1_head(raw: [u8], limits: LimitsConfig) -> ParsedHttp1Request f
     }
 }
 
-/// Strictly decode an HTTP/1.1 chunked transfer-encoded body within bounded limits.
-pub fn decode_chunked_body(raw: [u8], max_chunk: u64, max_body: u64) -> Vec<u8> fails { FramingError } {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let pos: u64 = 0
-    while true {
-        let crlf = find_crlf(raw, pos, raw.len()) ?? fail .Incomplete
-        if crlf == pos { fail .MalformedChunk }
+/// Incremental chunk decoder. Callers consume exactly `consumed` bytes and
+/// forward only `raw[data_start..data_end]`. A short size line or delimiter
+/// returns Incomplete without advancing the state. Bytes following the final
+/// empty trailer line belong to the next message.
+@derive(Copy, Eq, Show)
+pub struct ChunkRead {
+    pub consumed: u64
+    pub data_start: u64 = 0
+    pub data_end: u64 = 0
+    pub finished: bool = false
+}
 
-        // Parse hex chunk size (optional `;ext` ignored only if well-formed, no bare CR/LF)
-        let size_end = crlf
-        for i in pos..crlf {
-            if raw[i] == ';' {
-                size_end = i
-                break
-            }
-        }
-        let chunk_size = parse_hex_u64(raw[pos..size_end])?
-        if chunk_size > max_chunk { fail .ChunkTooLarge }
-        pos = crlf + 2
+@derive(Copy, Eq, Show)
+priv enum ChunkPhase { Size, Data, Delimiter, Trailers, Done }
 
-        if chunk_size == 0 {
-            // Must end with CRLF (empty trailer block)
-            if pos + 2 > raw.len() { fail .Incomplete }
-            if raw[pos] != '\r' || raw[pos + 1] != '\n' {
-                // Skip well-formed trailer headers until blank CRLF
-                let trailer_end = find_crlf_crlf(raw[pos..], raw.len() - pos) ?? fail .Incomplete
-                let _ = trailer_end
-            }
-            return std.bytes.Bytes.into_vec(move out)
-        }
+pub struct ChunkDecoder {
+    priv phase: ChunkPhase = .Size
+    priv remaining: u64 = 0
+    priv total: u64 = 0
+    priv trailers: u64 = 0
+    priv max_chunk: u64
+    priv max_body: u64
+}
 
-        let new_total = std.u64.checked_add(out.len(), chunk_size) catch {
-            _ => fail .BodyTooLarge
+pub fn ChunkDecoder.new(max_chunk: u64, max_body: u64) -> ChunkDecoder {
+    ChunkDecoder { max_chunk, max_body }
+}
+
+pub fn ChunkDecoder.read(mut d: ChunkDecoder, raw: [u8]) -> ChunkRead fails { FramingError } {
+    if d.phase == .Done { fail .MalformedChunk }
+    if raw.len() == 0 { fail .Incomplete }
+    if d.phase == .Data {
+        let n = std.num.min(raw.len(), d.remaining)
+        d.remaining -= n
+        if d.remaining == 0 { d.phase = .Delimiter }
+        return ChunkRead { consumed: n, data_end: n }
+    }
+    if d.phase == .Delimiter {
+        if raw.len() < 2 { fail .Incomplete }
+        if raw[0] != '\r' || raw[1] != '\n' { fail .MalformedChunk }
+        d.phase = .Size
+        return ChunkRead { consumed: 2 }
+    }
+    let end = match find_crlf(raw, 0, std.num.min(raw.len(), 8192)) {
+        .Some(n) => n
+        .None if raw.len() >= 8192 => fail .MalformedChunk
+        .None => fail .Incomplete
+    }
+    for i in 0..end {
+        if (raw[i] < 32 && raw[i] != '\t') || raw[i] == 127 { fail .MalformedChunk }
+    }
+    if d.phase == .Trailers {
+        d.trailers += end + 2
+        if d.trailers > 16384 { fail .HeadersTooLarge }
+        if end == 0 {
+            d.phase = .Done
+            return ChunkRead { consumed: 2, finished: true }
         }
-        if new_total > max_body { fail .BodyTooLarge }
-        if pos + chunk_size + 2 > raw.len() { fail .Incomplete }
-        if raw[pos + chunk_size] != '\r' || raw[pos + chunk_size + 1] != '\n' {
+        // Validate trailer syntax and discard it. Trailers cannot alter the
+        // already selected route, framing, identity or forwarded request.
+        let line = std.text.from_utf8_slice(raw[0..end]) catch { _ => fail .MalformedChunk }
+        let colon = line.find(":") catch { _ => fail .MalformedChunk }
+        let name = line[0..colon]
+        if !valid_token(name) || hop_header(name) || eq_ascii_icase(name, "content-length")
+            || eq_ascii_icase(name, "host") || is_identity_header(name) || is_sensitive_header(name, [])
+        {
             fail .MalformedChunk
         }
-        out.push_bytes(raw[pos..pos + chunk_size])
-        pos += chunk_size + 2
+        return ChunkRead { consumed: end + 2 }
+    }
+    let digits = end
+    for i in 0..end {
+        if raw[i] == ';' {
+            if i + 1 == end { fail .MalformedChunk }
+            digits = i
+            break
+        }
+    }
+    let size = parse_hex_u64(raw[0..digits])?
+    if size > d.max_chunk { fail .ChunkTooLarge }
+    if size > d.max_body - d.total { fail .BodyTooLarge }
+    d.total += size
+    d.remaining = size
+    d.phase = if size == 0 { .Trailers } else { .Data }
+    ChunkRead { consumed: end + 2 }
+}
+
+pub fn decode_chunked_body(raw: [u8], max_chunk: u64, max_body: u64) -> Vec<u8> fails { FramingError } {
+    let d = ChunkDecoder.new(max_chunk, max_body)
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    loop {
+        let chunk = d.read(raw[pos..])?
+        if chunk.data_end > 0 { out.push_bytes(raw[pos..pos + chunk.data_end]) }
+        pos += chunk.consumed
+        if chunk.finished { break }
     }
     std.bytes.Bytes.into_vec(move out)
 }

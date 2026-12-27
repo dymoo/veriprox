@@ -79,6 +79,7 @@ pub fn WafState.new(sip_key: std.crypto.SipKey, max_entries: u64, max_traces: u6
 
 /// Record a response status for behavioral spray detection (bounded `O(1)`).
 pub fn WafState.record_outcome(mut st: WafState, peer_key: str, status: u16, waf_hit: bool, now_ms: u64) {
+    if st.max_entries == 0 { return }
     if st.records.len() >= st.max_entries && !st.records.contains_str(peer_key) {
         // Bounded memory: drop table on hard cap rather than growing unboundedly
         st.records.clear()
@@ -122,9 +123,10 @@ pub fn WafState.behavior_bonus(st: WafState, peer_key: str) -> u32 {
 
 /// Append a redacted WAF decision trace to the bounded trace ring.
 pub fn WafState.push_trace(mut st: WafState, move trace: WafDecisionTrace) {
+    if st.max_traces == 0 { return }
     if st.traces.len() >= st.max_traces {
         // FIFO bounded drop of oldest half to keep amortized O(1)
-        let keep_from = st.traces.len() / 2
+        let keep_from = (st.traces.len() + 1) / 2
         let fresh: Vec<WafDecisionTrace> = Vec.with_capacity(st.max_traces)
         for i in keep_from..st.traces.len() {
             fresh.push(st.traces[i].clone())
@@ -454,11 +456,24 @@ pub fn evaluate_waf(
                 signals.push(WafSignal { category: "schema", fingerprint: "duplicate_query_param", weight: 75 })
                 score += 75
             }
+            for pair in canonical.query_params {
+                if schema.query_param_types.get_view(pair.name) is .Some(kind) {
+                    if !query_type_matches(pair.value, kind) {
+                        signals.push(WafSignal { category: "schema", fingerprint: "invalid_query_type", weight: 80 })
+                        score += 80
+                        break
+                    }
+                }
+            }
+            if body.len() > schema.max_body_bytes {
+                signals.push(WafSignal { category: "schema", fingerprint: "body_too_large", weight: 80 })
+                score += 80
+            }
             if !schema.allowed_content_types.is_empty() && body.len() > 0 {
                 let ct = find_header_value(headers, "content-type") ?? ""
                 let ct_ok: bool = false
                 for ci in 0..schema.allowed_content_types.len() {
-                    if starts_with_ascii_icase(ct, schema.allowed_content_types[ci]) {
+                    if eq_ascii_icase(ct.split(";")[0].trim(), schema.allowed_content_types[ci]) {
                         ct_ok = true
                         break
                     }
@@ -474,7 +489,7 @@ pub fn evaluate_waf(
                     score += 75
                 }
             }
-            if body.len() > 0 {
+            if body.len() > 0 && body.len() <= schema.max_body_bytes {
                 let ct = find_header_value(headers, "content-type") ?? ""
                 if starts_with_ascii_icase(ct, "application/json") || body[0] == '{' || body[0] == '[' {
                     if validate_json_schema_body(body, schema) is .Some(sig) {
@@ -603,4 +618,37 @@ priv fn is_json_ws(b: u8) -> bool {
 
 priv fn is_proto_pollution_key(k: [u8]) -> bool {
     k.eq(b"__proto__") || k.eq(b"constructor") || k.eq(b"prototype")
+}
+
+pub fn query_type_matches(value: str, kind: str) -> bool {
+    if kind == "string" { return true }
+    if value.is_empty() { return false }
+    if kind == "bool" { return value == "true" || value == "false" || value == "1" || value == "0" }
+    if kind == "int" {
+        let start: u64 = if value.starts_with("-") || value.starts_with("+") { 1 } else { 0 }
+        if value.len() == start { return false }
+        for i in start..value.len() {
+            if value.byte(i) < '0' || value.byte(i) > '9' { return false }
+        }
+        let n = if value.starts_with("+") { value[1..].clone() } else { value.clone() }
+        let _ = std.num.parse_i64(n) catch { _ => return false }
+        return true
+    }
+    if kind == "uuid" {
+        if value.len() != 36 { return false }
+        for i in 0..36 {
+            if i == 8 || i == 13 || i == 18 || i == 23 {
+                if value.byte(i) != '-' { return false }
+            } else if hex_nibble(value.byte(i)).is_none() { return false }
+        }
+        return true
+    }
+    if kind == "alphanumeric" {
+        for i in 0..value.len() {
+            let b = value.byte(i)
+            if !is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+        }
+        return true
+    }
+    false
 }

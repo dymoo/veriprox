@@ -1,0 +1,93 @@
+namespace veriprox.core
+
+test "exact paths outrank prefixes without exposing a second path" {
+    let cfg = parse_config_json(r#"{"routes":[
+        {"id":"general","hosts":["api.example.com"],"gate":{"type":"owner_only"},"upstream":{"endpoints":["127.0.0.1:9001"]}},
+        {"id":"probe","hosts":["api.example.com"],"exact_paths":["/status"],"methods":["GET"],"gate":{"type":"public"},"upstream":{"endpoints":["127.0.0.1:9001"]}}
+    ]}"#)?
+    let r = CompiledRouter.compile(cfg)?
+    assert r.match_route("api.example.com", "/status", "GET") == .Matched(1)
+    assert r.match_route("api.example.com", "/status", "POST") == .MethodNotAllowed(1)
+    assert r.match_route("api.example.com", "/status/private", "GET") == .Matched(0)
+    assert r.match_route("api.example.com", "/", "GET") == .Matched(0)
+    assert (try parse_config_json(r#"{"routes":[],"trust":{"owners":[]}}"#)).is_err()
+}
+
+test "typed query, body limits and exact media type" {
+    let cfg = parse_config_json(r#"{"routes":[{"id":"api","hosts":["api.example.com"],"upstream":{"endpoints":["127.0.0.1:8000"]},"waf":{"schema":{"allowed_content_types":["application/json"],"query_param_types":{"id":"int","ok":"bool","key":"alphanumeric","session":"uuid"}}}}]}"#)?
+    assert validate_config(cfg).ok
+    let rc = cfg.routes[0]
+    let profile = profile_client("GET", 1, [], .None)
+    let ok = canonicalize_target("/?id=-7&ok=1&key=name_1&session=00000000-0000-0000-0000-000000000000")?
+    assert evaluate_waf(cfg.waf, rc, ok, [], [], profile, 0).action == .Allow
+    for q in ["id=9223372036854775808", "ok=%32", "id=12.0", "session=1", "key=a+b"] {
+        let bad = canonicalize_target("/?$q")?
+        assert evaluate_waf(cfg.waf, rc, bad, [], [], profile, 0).action == .Block
+    }
+    let h: Vec<HeaderPair> = [HeaderPair { name: "Content-Type", value: "application/json; charset=utf-8" }]
+    assert evaluate_waf(cfg.waf, rc, ok, h, b"{}", profile, 0).action == .Allow
+    let other: Vec<HeaderPair> = [HeaderPair { name: "Content-Type", value: "application/jsonlines" }]
+    assert evaluate_waf(cfg.waf, rc, ok, other, b"{}", profile, 0).action == .Block
+    assert query_type_matches("-9223372036854775808", "int")
+    assert !query_type_matches("42 ", "int")
+}
+
+test "configuration rejects external admin binds, unknown fields and incomplete pins" {
+    for raw in [
+        r#"{"listeners":{"admin":"0.0.0.0:2019"}}"#,
+        r#"{"listeners":{"https":{"listen":"0.0.0.0:8443"}}}"#,
+        r#"{"routes":[{"id":"app","hosts":["example.com"],"upstream":{"endpoints":["example.com:443"],"expected_sni":"origin.example.com"}}]}"#,
+        r#"{"routes":[{"id":"app","hosts":["example.com"],"upstream":{"endpoints":["example.com:443"],"response_header_timeout_ms":0}}]}"#,
+    ] {
+        let cfg = parse_config_json(raw)?
+        assert !validate_config(cfg).ok
+    }
+    assert is_loopback_socket("[::1]:2019")
+    assert valid_authority("[::1]:8096", true)
+    assert valid_authority("web.example.test:8096", true)
+    assert !valid_authority("web.example.test", true)
+    assert !valid_authority("web.example.test:123:456", true)
+    assert !valid_authority("web.example.test:70000", true)
+}
+
+test "MCP policy accepts allowed methods and enforces prompt size" {
+    let p = McpPolicyConfig {
+        enabled: true,
+        allowed_jsonrpc_methods: ["tools/list"],
+        max_prompt_bytes: .Some(128),
+    }
+    let good = r#"{"jsonrpc":"2.0","method":"tools/list","id":1}"#
+    let other = r#"{"jsonrpc":"2.0","method":"initialize","id":1}"#
+    assert inspect_mcp_jsonrpc(good, p) is .Allowed { .. }
+    assert inspect_mcp_jsonrpc(other, p) is .Blocked { .. }
+    assert inspect_mcp_jsonrpc(good, McpPolicyConfig { max_prompt_bytes: .Some(16), ..p }) is .Blocked { .. }
+    assert !redact_query_string("to%6ben=hidden", []).contains("hidden")
+}
+
+test "v1 map response headers normalize into the ordered representation" {
+    let cfg = parse_config_json(r#"{"routes":[{"id":"api","hosts":["example.com"],"response_headers":{"Cache-Control":"private"},"upstream":{"endpoints":["127.0.0.1:8096"]}}]}"#)?
+    assert cfg.routes[0].response_headers[0].name == "Cache-Control"
+    assert cfg.routes[0].response_headers[0].value == "private"
+    assert parse_config_json(std.json.encode(cfg))? == cfg
+}
+
+test "chunk decoder handles fragments and preserves the next message" {
+    let raw = b"7\r\nx0\r\n\r\ny\r\n0\r\nX-End: 1\r\n\r\nNEXT"
+    let d = ChunkDecoder.new(7, 7)
+    let pos: u64 = 0
+    let body = std.bytes.Bytes.new()
+    for end in 1..=raw.len() {
+        let step = d.read(raw[pos..end]) catch {
+            FramingError.Incomplete => continue
+            _ => { assert false; return }
+        }
+        body.push_bytes(raw[pos + step.data_start..pos + step.data_end])
+        pos += step.consumed
+        if step.finished { break }
+    }
+    assert body.to_str()? == "x0\r\n\r\ny"
+    assert std.text.from_utf8_slice(raw[pos..])? == "NEXT"
+    assert (try decode_chunked_body(b"1\r\na\r\n1\r\nb\r\n0\r\n\r\n", 8, 1)) == .Err(.BodyTooLarge)
+    let t = canonicalize_target("/media/Some%20Film%3F/?id=one%20two")?
+    assert wire_target(t.path, t.raw_query) == "/media/Some%20Film%3F/?id=one%20two"
+}

@@ -78,13 +78,16 @@ pub fn CompiledRouter.compile(cfg: ProxyConfig) -> CompiledRouter fails { Router
         }
         routes.push(CompiledRoute { index: idx, config: rc.clone(), deny_trie })
 
+        let prefixes = rc.path_prefixes.clone()
+        if prefixes.is_empty() && rc.exact_paths.is_empty() { prefixes.push("/") }
+        for path in rc.exact_paths { prefixes.push(path.clone()) }
         for h in 0..rc.hosts.len() {
             let host_lower = to_ascii_lower(strip_host_port(rc.hosts[h]))
             if host_lower.starts_with("*.") {
                 let suffix = host_lower[1..].clone()
-                insert_route_prefixes(mut wildcard_map, suffix, rc.path_prefixes, idx)
+                insert_route_prefixes(mut wildcard_map, suffix, prefixes, idx)
             } else {
-                insert_route_prefixes(mut exact_hosts, host_lower, rc.path_prefixes, idx)
+                insert_route_prefixes(mut exact_hosts, host_lower, prefixes, idx)
             }
         }
     }
@@ -121,7 +124,8 @@ pub fn CompiledRouter.match_route(
     // 2. Wildcard host radix tries (`*.example.com` -> suffix `.example.com`)
     for i in 0..r.wildcard_hosts.len() {
         let (suffix, path_trie) = r.wildcard_hosts[i]
-        if host_clean.ends_with(suffix) && host_clean.len() > suffix.len() {
+        if host_clean.ends_with(suffix) && host_clean.len() > suffix.len()
+            && !host_clean[0..host_clean.len() - suffix.len()].contains(".") {
             let m = match_in_path_trie(r.routes, path_trie, canonical_path, method)
             if !(m is .NotFound) { return m }
         }
@@ -333,15 +337,18 @@ priv fn match_in_path_trie(
     // Walk matching prefixes from longest down; check segment boundary (`/` or exact match)
     let best_len: u64 = 0
     let best_idx: Option<u64> = .None
-    let matched_any: bool = false
-
+    let exact = false
     path_trie.for_each_prefixes_of(canonical_path) { plen, idxs =>
         if is_prefix_boundary(canonical_path, plen) {
-            if !matched_any || plen > best_len {
-                if idxs.len() > 0 {
+            for idx in idxs {
+                let rc = routes[idx].config
+                let hit = plen == canonical_path.len() && rc.exact_paths.contains(canonical_path)
+                let prefix = (rc.path_prefixes.is_empty() && rc.exact_paths.is_empty())
+                    || rc.path_prefixes.contains(canonical_path[0..plen])
+                if (hit || prefix) && (plen > best_len || (plen == best_len && hit && !exact)) {
                     best_len = plen
-                    best_idx = .Some(idxs[0])
-                    matched_any = true
+                    best_idx = .Some(idx)
+                    exact = hit
                 }
             }
         }

@@ -53,6 +53,7 @@ pub linear struct ForwardPermit {
     priv swarm_action: SwarmAction
 }
 
+pub fn ForwardPermit.route_index(p: ForwardPermit) -> u64 { p.route_index }
 pub fn ForwardPermit.route_id(p: ForwardPermit) -> view str { p.route_id }
 pub fn ForwardPermit.canonical_path(p: ForwardPermit) -> view str { p.canonical_path }
 pub fn ForwardPermit.raw_query(p: ForwardPermit) -> view str { p.raw_query }
@@ -200,7 +201,7 @@ pub fn evaluate_request_pipeline(
                 req.now_ms,
                 "_none",
                 req.method,
-                req.raw_target,
+                "_invalid",
                 "",
                 400,
                 req.peer_ip,
@@ -364,12 +365,17 @@ pub fn evaluate_request_pipeline(
 
     // Stage 5: Anti-Agent-Swarm Shield (trap paths, MCP JSON-RPC, concurrency, loop breaker, budget)
     let principal = derive_cluster_principal(req.peer_ip, profile.ja4)
-    let (swarm_action, slot_held): (SwarmAction, bool) = match route.swarm {
+    let (swarm_action, slot_held): (SwarmAction, bool) = if route.mcp is .Some(policy)
+        && (inspect_mcp_jsonrpc(req.body.view_of(), policy) is .Blocked { .. })
+    {
+        swarm.mcp_tool_blocks += 1
+        (SwarmAction.Block { status: 403, reason_code: 4, mask_error: false }, false)
+    } else { match route.swarm {
         .Some(sw_cfg) => swarm.check_and_acquire(
             route.id, sw_cfg, principal, req.method, canon.path, req.body.view_of(), req.now_ms,
         )
         .None => (.Allow, false)
-    }
+    } }
 
     match swarm_action {
         .Abort => {
@@ -422,11 +428,8 @@ pub fn evaluate_request_pipeline(
             swarm.release_and_charge(route.id, principal, true, rd.status, 0)
         }
         let loc = if rd.preserve_path_query {
-            if canon.raw_query.is_empty() {
-                "${rd.target}${canon.path}"
-            } else {
-                "${rd.target}${canon.path}?${canon.raw_query}"
-            }
+            let target = wire_target(canon.path, canon.raw_query)
+            "${rd.target}$target"
         } else {
             rd.target.clone()
         }

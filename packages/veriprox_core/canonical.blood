@@ -46,7 +46,7 @@ pub fn canonicalize_target(raw_target: str) -> CanonicalTarget fails { EvasionEr
     for i in 0..raw_target.len() {
         let b = raw_target.byte(i)
         if b == 0 { fail .NullByte }
-        if b < 0x20 || b == 0x7f { fail .ControlChar }
+        if b <= 0x20 || b == 0x7f || b == '#' { fail .ControlChar }
         if b == '?' && q_pos.is_none() {
             q_pos = .Some(i)
         }
@@ -130,6 +130,8 @@ pub fn canonicalize_target(raw_target: str) -> CanonicalTarget fails { EvasionEr
             norm.push_str(segments[si])
         }
     }
+    // Preserve a base URL's trailing slash for relative links, media and redirects.
+    if !segments.is_empty() && decoded_str.ends_with("/") { norm.push_byte('/') }
     let norm_path = norm.to_str() catch { _ => fail .InvalidUtf8 }
 
     // Parse and anti-evasion-check query string
@@ -210,4 +212,26 @@ priv fn decode_query_component(raw: str) -> str fails { EvasionError } {
         }
     }
     out.to_str() catch { _ => fail .InvalidUtf8 }
+}
+
+/// A decoded path is not a wire request target. Escape delimiters and UTF-8
+/// bytes on the way out and keep the validated opaque query unchanged.
+pub fn wire_target(path: str, query: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len() + query.len() + 1)
+    let digits = "0123456789ABCDEF"
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if is_ascii_alnum(b) || (b is '/' | '-' | '_' | '.' | '~' | ':' | '@' | '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '=') {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(digits.byte((b >> 4).to_u64()))
+            out.push_byte(digits.byte((b & 15).to_u64()))
+        }
+    }
+    if !query.is_empty() {
+        out.push_byte('?')
+        out.push_str(query)
+    }
+    out.to_str() ?? ""
 }

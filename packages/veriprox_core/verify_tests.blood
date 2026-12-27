@@ -487,6 +487,7 @@ priv fn reference_path(path: str) -> Option<str> {
         if !part.is_empty() && part != "." { parts.push(part.clone()) }
     }
     let tail = std.text.join(parts, "/")
+    if !tail.is_empty() && decoded.ends_with("/") { return .Some("/$tail/") }
     .Some("/$tail")
 }
 

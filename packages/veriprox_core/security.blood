@@ -34,6 +34,9 @@ pub fn evaluate_security_gate(
     // 2. Non-bypassable route gate evaluation (default-deny)
     let gt = route.gate.r#type
     if gt == "public" {
+        if matches_never_public(strip_host_port(host), router.config.trust.never_public_hosts) {
+            return .Deny { status: 403, reason: "host restricted from public exposure" }
+        }
         return .Allow
     }
     if gt == "owner_only" {
@@ -73,7 +76,11 @@ pub fn is_identity_header(name: str) -> bool {
         || eq_ascii_icase(name, "forwarded")
         || eq_ascii_icase(name, "x-real-ip")
         || eq_ascii_icase(name, "x-pgadmin-user")
-        || eq_ascii_icase(name, "cf-access-authenticated-user-email")
+        || starts_with_ascii_icase(name, "cf-access-")
+        || eq_ascii_icase(name, "cf-connecting-ip")
+        || eq_ascii_icase(name, "true-client-ip")
+        || eq_ascii_icase(name, "x-original-url")
+        || eq_ascii_icase(name, "x-rewrite-url")
 }
 
 /// Scrub all spoofable identity/forwarding headers from a request header list.
@@ -101,7 +108,11 @@ pub fn is_sensitive_header(name: str, extra: Vec<str>) -> bool {
         || eq_ascii_icase(name, "x-management-key")
         || eq_ascii_icase(name, "x-clickhouse-key")
         || eq_ascii_icase(name, "cf-access-jwt-assertion")
-        || eq_ascii_icase(name, "cf-access-token")
+        || starts_with_ascii_icase(name, "cf-access-")
+        || eq_ascii_icase(name, "referer")
+        || eq_ascii_icase(name, "x-emby-authorization")
+        || eq_ascii_icase(name, "x-emby-token")
+        || eq_ascii_icase(name, "x-mediabrowser-token")
     {
         return true
     }
@@ -156,7 +167,8 @@ pub fn redact_query_string(raw_query: str, extra_params: Vec<str>) -> str {
                         let key: view str = raw_query[start..ep]
                         out.push_str(key)
                         out.push_byte('=')
-                        if is_sensitive_query_param(key, extra_params) {
+                        let decoded_key = try decode_query_component(key)
+                        if decoded_key.is_err() || is_sensitive_query_param(decoded_key.ok() ?? "", extra_params) {
                             out.push_str("[REDACTED]")
                         } else {
                             let val: view str = raw_query[ep + 1..idx]
