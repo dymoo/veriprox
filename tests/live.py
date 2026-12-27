@@ -75,7 +75,22 @@ class Origin(http.server.BaseHTTPRequestHandler):
             self.server.release.wait(5)
             self.wfile.write(b"9\r\ndata: 2\n\n\r\n0\r\n\r\n")
         elif self.path == "/media/":
-            self.respond(MEDIA, 206)
+            interval = self.headers.get("Range")
+            lo, hi = 0, len(MEDIA) - 1
+            if interval is not None:
+                lo, hi = (int(v) for v in interval.removeprefix("bytes=").split("-"))
+                if not 0 <= lo <= hi < len(MEDIA):
+                    self.respond(b"", 416)
+                    return
+            self.send_response(206 if interval else 200)
+            self.send_header("Content-Length", str(hi - lo + 1))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", '"fixture"')
+            if interval:
+                self.send_header("Content-Range", f"bytes {lo}-{hi}/{len(MEDIA)}")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(MEDIA[lo:hi+1])
         elif self.path == "/socket" and self.headers.get("Upgrade", "").lower() == "websocket":
             key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
             self.send_response_only(101, "Switching Protocols")
@@ -335,9 +350,15 @@ class Live(unittest.TestCase):
             with running(cfg):
                 self.assertEqual(request(cfg, "https", host="localhost")[:2], (200, b"app"))
                 self.assertEqual(request(cfg, "https")[0], 421)
-                self.assertEqual(request(cfg, path="/media/")[:2], (206, MEDIA))
+                self.assertEqual(request(cfg, path="/media/")[:2], (200, MEDIA))
+                status, part, fields = request(cfg, path="/media/", Range="bytes=37-65549")
+                self.assertEqual(status, 206)
+                self.assertEqual(fields["Content-Range"], f"bytes 37-65549/{len(MEDIA)}")
+                self.assertEqual(fields["Accept-Ranges"], "bytes")
+                self.assertEqual(fields["ETag"], '"fixture"')
+                self.assertEqual(part, MEDIA[37:65550])
                 head, body, fields = request(cfg, path="/media/", method="HEAD")
-                self.assertEqual((head, body, fields["Content-Length"]), (206, b"", str(len(MEDIA))))
+                self.assertEqual((head, body, fields["Content-Length"]), (200, b"", str(len(MEDIA))))
                 with contextlib.closing(connect(cfg)) as conn:
                     conn.request("POST", "/echo", [b"first", b"second"], {"Host": HOST}, encode_chunked=True)
                     self.assertEqual(conn.getresponse().read(), b"firstsecond")
@@ -496,10 +517,12 @@ class Live(unittest.TestCase):
             cfg["listeners"]["https"]["enable_http3"] = version == "3"
             port = port_of(cfg, "https")
             with running(cfg) as (_, log):
-                def get(path, send=None, host=HOST):
+                def get(path, send=None, host=HOST, span=None):
                     command = [curl, "--silent", "--show-error", "--max-time", "8",
                                "--insecure", "--noproxy", "*", flag, "--resolve", f"{HOST}:{port}:127.0.0.1",
                                "-H", f"Host: {host}", "--write-out", "\n%{http_version}:%{response_code}"]
+                    if span is not None:
+                        command += ["--range", span]
                     if send is not None:
                         command += ["--data-binary", "@-"]
                     result = subprocess.run(command + [f"https://{HOST}:{port}{path}"], input=send, capture_output=True)
@@ -532,7 +555,10 @@ class Live(unittest.TestCase):
                 self.assertEqual(get("/", host="localhost")[0], 421)
                 self.assertEqual(get("/echo", b"v" * 131072), (200, b"v" * 131072))
                 status, received = get("/media/")
+                self.assertEqual(status, 200)
+                status, part = get("/media/", span="65539-2097155")
                 self.assertEqual(status, 206)
+                self.assertTrue(part == MEDIA[65539:2097156])
                 self.assertEqual(len(received), len(MEDIA))
                 self.assertTrue(received == MEDIA)
                 metrics = request(cfg, "metrics", path="/metrics")[1]
