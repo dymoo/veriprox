@@ -1,0 +1,30 @@
+namespace veriprox.io
+
+/// GET is HTTPS only. A bearer token is never sent with a POST or redirect.
+/// Response capacity and wall timeout are fixed by each host-side caller.
+pub fn get_json(url: str, ca: str, bearer: std.Redacted<str>, capacity: u64)
+    -> str needs { Native } fails { Error }
+{
+    if !url.starts_with("https://") || capacity == 0 || capacity > 16_777_216 { fail .Setup }
+    let data = std.bytes.Bytes.new()
+    data.resize(capacity, 0)
+    let used: u32 = 0
+    let token: view str = bearer.expose()
+    let status = Native.request(url, ca, token, [], mut data.slice_mut(0, capacity), mut used, 3000)
+    if status != 200 || used.to_u64() > capacity { fail .Read }
+    data.truncate(used.to_u64())
+    data.to_str() catch { _ => fail .Read }
+}
+
+pub fn post_json(url: str, json: str) -> bool needs { Native } {
+    if json.is_empty() { return false }
+    let buf = std.bytes.Bytes.new()
+    buf.resize(4096, 0)
+    let used: u32 = 0
+    let status = Native.request(url, "", [], json, mut buf.slice_mut(0, 4096), mut used, 1500)
+    status >= 200 && status < 300
+}
+
+pub fn verify_signature(ec: bool, first: [u8], second: [u8], message: [u8], sig: [u8]) -> bool needs { Native } {
+    Native.verify(if ec { 1 } else { 0 }, first, second, message, sig) == 1
+}

@@ -208,7 +208,79 @@ def running(cfg, *args, env=None):
                 raise AssertionError(f"unclean exit {p.returncode}")
 
 
+def tls_fixture(directory):
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                    "-nodes", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
+                    "-keyout", "key.pem", "-out", "cert.pem", "-days", "1"],
+                   cwd=directory, check=True, capture_output=True)
+    cert = str(Path(directory) / "cert.pem")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, str(Path(directory) / "key.pem"))
+    return context, cert
+
+
 class Live(unittest.TestCase):
+    def test_access_jwks(self):
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, utils
+
+        def b64(raw):
+            return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+        def number(n, size):
+            return b64(n.to_bytes(size, "big"))
+
+        rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        ec_key = ec.generate_private_key(ec.SECP256R1())
+        r = rsa_key.public_key().public_numbers()
+        e = ec_key.public_key().public_numbers()
+        keys = [
+            dict(kid="a", kty="RSA", alg="RS256", n=number(r.n, 256), e=number(r.e, 3)),
+            dict(kid="b", kty="EC", alg="ES256", crv="P-256", x=number(e.x, 32), y=number(e.y, 32)),
+        ]
+
+        def signed(kid, **overrides):
+            claims = dict(iss="https://example-team.cloudflareaccess.com", sub="test-user",
+                          aud=["docs"], exp=int(time.time()) + 120)
+            claims.update(overrides)
+            header = dict(alg="RS256" if kid == "a" else "ES256", typ="JWT", kid=kid)
+            msg = ".".join(b64(json.dumps(v).encode()) for v in [header, claims])
+            if kid == "a":
+                signature = rsa_key.sign(msg.encode(), padding.PKCS1v15(), hashes.SHA256())
+            else:
+                pair = utils.decode_dss_signature(ec_key.sign(msg.encode(), ec.ECDSA(hashes.SHA256())))
+                signature = b"".join(part.to_bytes(32, "big") for part in pair)
+            return {"Cf-Access-Jwt-Assertion": msg + "." + b64(signature)}
+
+        class KeyServer(Origin):
+            def do_GET(self):
+                self.server.calls.append(self.path)
+                self.respond(json.dumps({"keys": keys}).encode())
+
+        with tempfile.TemporaryDirectory() as d, origin("app") as app:
+            ctx, cert = tls_fixture(d)
+            with origin("keys", ctx, KeyServer) as jwks:
+                cfg = configuration(app.server_port)
+                cfg["routes"][0]["gate"] = dict(type="access_gated", team_name="example-team",
+                                                 aud_tags=["docs"], require_tunnel=True,
+                                                 jwks_url=f"https://{address(jwks.server_port)}/certs",
+                                                 jwks_ca_pem_path=cert)
+                with running(cfg) as (_, log):
+                    self.assertEqual(request(cfg)[0], 401)
+                    self.assertEqual(request(cfg, source="127.0.0.2", **signed("b"))[0], 403)
+                    self.assertFalse(jwks.calls)
+                    for kid in ("a", "b"):
+                        self.assertEqual(request(cfg, **signed(kid))[0], 200)
+                        self.assertIsNone(app.calls[-1][1].get("Cf-Access-Jwt-Assertion"))
+                        self.assertEqual(request(cfg, **signed(kid, aud="docs"))[0], 200)
+                        self.assertEqual(request(cfg, **signed(kid, aud=["elsewhere"]))[0], 401)
+                        self.assertEqual(request(cfg, **signed(kid, exp=1))[0], 401)
+                        self.assertEqual(request(cfg, **signed(kid, iss="https://example.test"))[0], 401)
+                    self.assertEqual(jwks.calls, ["/certs"])
+                    self.assertEqual(len(app.calls), 4)
+                    log.seek(0)
+                    self.assertNotIn(b"eyJ", log.read())
+
     def test_reload_peer_and_metrics(self):
         with origin("one") as a, origin("two") as b:
             cfg = configuration(a.server_port)
@@ -285,6 +357,28 @@ class Live(unittest.TestCase):
                         mask = os.urandom(4)
                         sock.sendall(b"\x81\x82" + mask + bytes(b ^ m for b, m in zip(b"ok", mask)))
                         self.assertEqual(f.read(4), b"\x81\x02ok")
+
+    def test_loki_redaction_and_runtime_toggle(self):
+        with origin("app") as a, origin("sink") as sink:
+            cfg = configuration(a.server_port)
+            cfg["observability"].update(emit_access_logs=False, loki_push_url=f"http://{address(sink.server_port)}/push")
+            with running(cfg):
+                self.assertEqual(request(cfg, path="/silent")[0], 200)
+                self.assertEqual(admin(cfg, "/config", {"emit_access_logs": True}, "PATCH")[0], 200)
+                self.assertEqual(request(cfg, path="/healthz")[0], 200)
+                for _ in range(3):
+                    self.assertEqual(request(cfg, path="/visible?token=private-value",
+                                             Cookie="sid=private-cookie", Authorization="private-header")[0], 200)
+                eventually(lambda: bool(sink.calls))
+            entries = []
+            for path, headers, body in sink.calls:
+                self.assertEqual(path, "/push")
+                self.assertEqual(headers["Content-Type"], "application/json")
+                self.assertNotIn(b"private-", body)
+                for stream in json.loads(body)["streams"]:
+                    entries.extend(json.loads(value[1]) for value in stream["values"])
+            self.assertEqual([v["path"] for v in entries], ["/visible"] * 3)
+            self.assertTrue(all(v["redacted_query"] == "token=[REDACTED]" for v in entries))
 
     def test_shared_slot_and_graceful_drain(self):
         with origin("app") as a:

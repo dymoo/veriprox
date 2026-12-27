@@ -76,3 +76,54 @@ priv fn should_suppress_healthcheck(path: str, status: u16, drop_paths: Vec<str>
     }
     false
 }
+
+/// Optional Loki delivery is best effort and cannot stall forwarding. The
+/// queue contains only records already redacted by the core. Stderr remains
+/// available to a node log collector if the remote service is unavailable.
+priv fn audit_live(t: Traffic, m: ProxyMetrics, move record: veriprox.core.RedactedAuditLog,
+    obs: veriprox.core.ObservabilityConfig) needs { AuditSink } {
+    if obs.emit_access_logs && obs.loki_push_url.is_some() {
+        let payload = record.redacted()
+        if !should_suppress_healthcheck(payload.path, payload.status, obs.drop_healthcheck_2xx_paths) {
+            let line = std.json.encode(payload)
+            if line.len() > 65536 || t.logs.try_send(line).is_err() {
+                m.loki_dropped_total.inc()
+            }
+        }
+    }
+    AuditSink.emit(move record, obs)
+}
+
+priv fn send_logs(t: Traffic, m: ProxyMetrics, destination: Option<str>)
+    needs { veriprox.io.Native, std.sys.Clock }
+{
+    let .Some(url) = destination else { return }
+    let last: i64 = 0
+    loop {
+        let first = t.logs.recv() catch { _ => return }
+        let batch: Vec<str> = [first]
+        let size = batch[0].len()
+        while batch.len() < 32 && size < 262144 {
+            let .Ok(line) = t.logs.recv_timeout(10000000) else { break }
+            size += line.len()
+            batch.push(line)
+        }
+        let json = std.bytes.Bytes.new()
+        json.push_str(r#"{"streams":[{"stream":{"service_name":"veriprox"},"values":["#)
+        for i in 0..batch.len() {
+            if i != 0 { json.push_byte(',') }
+            last = std.num.max(std.sys.Clock.wall().ns, last + 1)
+            json.push_str("[\"$last\",")
+            json.push_str(std.json.encode(batch[i]))
+            json.push_byte(']')
+        }
+        json.push_str("]}]}")
+        if !veriprox.io.post_json(url, json.to_str() ?? "") {
+            m.loki_dropped_total.add(batch.len())
+            if t.draining.load(.Acquire) {
+                m.loki_dropped_total.add(t.logs.len())
+                return
+            }
+        }
+    }
+}

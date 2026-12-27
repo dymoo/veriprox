@@ -1,0 +1,171 @@
+namespace veriprox.server
+
+/// Access public keys are indexed by configured team and trust source.
+/// The request can select a kid but cannot select the key URL or algorithm.
+@derive(std.Json)
+priv struct AccessKey {
+    priv kid: str
+    priv kty: str
+    priv alg: Option<str> = .None
+    priv r#use: Option<str> = .None
+    priv n: str = ""
+    priv e: str = ""
+    priv x: str = ""
+    priv y: str = ""
+    priv crv: str = ""
+}
+
+@derive(std.Json)
+priv struct KeyDocument {
+    priv keys: Vec<AccessKey>
+}
+
+priv struct KeySet {
+    priv keys: Vec<AccessKey> = []
+    priv attempted_ns: u64
+    priv expires_ns: u64 = 0
+}
+
+priv struct KeyCache {
+    priv teams: Map<str, KeySet> = Map.new()
+}
+
+@derive(std.Json)
+priv struct JwtHeader {
+    priv alg: str
+    priv kid: str
+    priv crit: Vec<str> = []
+    priv b64: bool = true
+}
+
+@derive(std.Json)
+priv struct SignedClaims {
+    priv iss: str
+    priv sub: str = ""
+    priv common_name: str = ""
+    priv aud: std.json.Value
+    priv exp: i64
+    priv nbf: Option<i64> = .None
+    priv iat: Option<i64> = .None
+}
+
+priv fn select_key(keys: Vec<AccessKey>, kid: str) -> Option<AccessKey> {
+    let answer: Option<AccessKey> = .None
+    for item in keys {
+        if item.kid == kid {
+            if answer.is_some() { return .None }
+            answer = .Some(item.clone())
+        }
+    }
+    answer
+}
+
+priv fn lookup_access_key(
+    traffic: Traffic, gate: veriprox.core.SecurityGateConfig, team: str, kid: str,
+) -> Option<AccessKey> needs { veriprox.io.Native, std.sys.Clock } {
+    let url = gate.jwks_url ?? "https://$team.cloudflareaccess.com/cdn-cgi/access/certs"
+    let ca = gate.jwks_ca_pem_path ?? ""
+    let index = std.json.encode([team.clone(), url.clone(), ca.clone()].to_vec())
+    let now = std.sys.Clock.now()
+    let (cached, refresh) = traffic.keys.with { mut cache =>
+        let previous = cache.teams.remove(index)
+        let set = previous ?? KeySet { attempted_ns: 0 }
+        let valid = set.expires_ns > now
+        let hit: Option<AccessKey> = if valid { select_key(set.keys, kid) } else { .None }
+        let fetch = hit.is_none() && (set.attempted_ns == 0 || now >= set.attempted_ns + 30000000000)
+        if fetch { set.attempted_ns = now }
+        if cache.teams.len() >= 128 { cache.teams.clear() }
+        cache.teams.insert(index.clone(), move set)
+        (hit, fetch)
+    }
+    if !refresh { return cached }
+    // No network operations under the cache lock. A missing, expired or
+    // unrecognized key fails closed even while another request refreshes.
+    let payload = veriprox.io.get_json(url, ca, std.Redacted.new(""), 524288) catch { _ => return .None }
+    let doc = std.json.decode<KeyDocument>(payload) catch { _ => return .None }
+    if doc.keys.is_empty() || doc.keys.len() > 64 { return .None }
+    let selected = select_key(doc.keys, kid)
+    traffic.keys.with { mut cache =>
+        cache.teams.insert(index.clone(), KeySet {
+            keys: doc.keys.clone(), attempted_ns: now, expires_ns: now + 300000000000,
+        })
+    }
+    selected
+}
+
+priv fn jwt_bytes(text: str) -> Option<Vec<u8>> {
+    if text.is_empty() { return .None }
+    (try std.enc.base64_decode_vec(text, .UrlNoPad)).ok()
+}
+
+priv fn access_signature(key: AccessKey, alg: str, message: str, sig: [u8]) -> bool needs { veriprox.io.Native } {
+    if (key.alg ?? alg) != alg || (key.r#use ?? "sig") != "sig" { return false }
+    if alg == "RS256" && key.kty == "RSA" {
+        let n = jwt_bytes(key.n) ?? return false
+        let e = jwt_bytes(key.e) ?? return false
+        return veriprox.io.verify_signature(false, n, e, message, sig)
+    }
+    if alg == "ES256" && key.kty == "EC" && key.crv == "P-256" {
+        let x = jwt_bytes(key.x) ?? return false
+        let y = jwt_bytes(key.y) ?? return false
+        return veriprox.io.verify_signature(true, x, y, message, sig)
+    }
+    false
+}
+
+priv fn allowed_audience(aud: std.json.Value, allowed: Vec<str>) -> bool {
+    if aud is .Str { value } { return !value.is_empty() && allowed.contains(value) }
+    let values = std.json.decode<Vec<str>>(std.json.encode(aud)) catch { _ => return false }
+    for v in values {
+        if !v.is_empty() && allowed.contains(v) { return true }
+    }
+    false
+}
+
+priv fn access_subject(
+    traffic: Traffic, gate: veriprox.core.SecurityGateConfig, token: str,
+) -> Option<str> needs { veriprox.io.Native, std.sys.Clock } {
+    if token.len() > 16384 { return .None }
+    let parts = token.split(".")
+    if parts.len() != 3 || parts[0].len() > 2048 { return .None }
+    let hdr_raw = jwt_bytes(parts[0]) ?? return .None
+    let header = std.json.decode_bytes<JwtHeader>(hdr_raw) catch { _ => return .None }
+    if header.kid.is_empty() || header.kid.len() > 256 || !header.crit.is_empty() || !header.b64
+        || !(header.alg == "RS256" || header.alg == "ES256") { return .None }
+    let sig = jwt_bytes(parts[2]) ?? return .None
+    let team = veriprox.core.to_ascii_lower(gate.team_name ?? return .None)
+    let key = lookup_access_key(traffic, gate, team, header.kid) ?? return .None
+    let message = "${parts[0]}.${parts[1]}"
+    if !access_signature(key, header.alg, message, sig) { return .None }
+    let payload = jwt_bytes(parts[1]) ?? return .None
+    let claims = std.json.decode_bytes<SignedClaims>(payload) catch { _ => return .None }
+    let now = std.sys.Clock.wall().ns / 1000000000
+    if claims.iss != "https://$team.cloudflareaccess.com" || claims.exp <= now
+        || (claims.nbf ?? 0) > now + 30 || (claims.iat ?? 0) > now + 30
+        || !allowed_audience(claims.aud, gate.aud_tags)
+    { return .None }
+    if !claims.sub.is_empty() { return .Some(claims.sub.clone()) }
+    if !claims.common_name.is_empty() { return .Some(claims.common_name.clone()) }
+    .None
+}
+
+priv fn verify_incoming(
+    traffic: Traffic, m: ProxyMetrics, snapshot: Snapshot, mut req: veriprox.core.IncomingRequest, idx: Option<u64>,
+) needs { veriprox.io.Native, std.sys.Clock } {
+    let .Some(i) = idx else { return }
+    let route = snapshot.router.routes[i].config
+    if route.gate.r#type != "access_gated" { return }
+    req.verified_access_sub = .None
+    if route.gate.require_tunnel && !req.via_tunnel && !snapshot.router.is_tunnel_peer(req.peer_ip) { return }
+    let value: str = ""
+    let count: u64 = 0
+    for h in req.headers {
+        if veriprox.core.eq_ascii_icase(h.name, "cf-access-jwt-assertion") {
+            count += 1
+            value = h.value.clone()
+        }
+    }
+    if count == 1 { req.verified_access_sub = access_subject(traffic, route.gate, value) }
+    let result = if req.verified_access_sub.is_some() { "ok" } else if count == 0 { "missing" } else { "rejected" }
+    let _ = try m.access_jwt_verifications_total.inc([route.id.clone(), result])
+}

@@ -8,6 +8,8 @@ priv struct SessionPtr { priv raw: u64 }
 
 pub shareable extern service Native {
     priv fn dev_identity(mut cert: [u8], mut key: [u8], mut clen: u32, mut klen: u32) -> i32 = "vp_dev_identity"
+    priv fn request(url: [u8], ca: [u8], bearer: [u8], json: [u8], mut data: [u8], mut used: u32, timeout_ms: u32) -> i32 = "vp_request"
+    priv fn verify(ec: i32, first: [u8], second: [u8], message: [u8], sig: [u8]) -> i32 = "vp_verify"
     priv fn init() -> i32 = "vp_init"
     priv fn drain(ms: u64) = "vp_drain"
     priv fn nonblock(fd: i32) -> i32 = "vp_nonblock"

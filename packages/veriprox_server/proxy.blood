@@ -317,7 +317,7 @@ priv fn reject_live(
     }
     let latency = (std.sys.Clock.now() - start) / 1000
     m.record_http(id, protocol, req.method, status, latency, rej.client_class().to_owned(), rej.waf_action().to_owned(), rej.swarm_action().to_owned())
-    AuditSink.emit(rej.into_audit(), obs)
+    audit_live(traffic, m, rej.into_audit(), obs)
 }
 
 priv fn respond_live(
@@ -327,6 +327,7 @@ priv fn respond_live(
 ) needs { veriprox.io.Native, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Poll, AuditSink } {
     let start = std.sys.Clock.now()
     let idx = snapshot.route(req)
+    verify_incoming(traffic, m, snapshot, mut req, idx)
     let obs = route_observability(snapshot, idx)
     let out = traffic.evaluate(snapshot, req, idx)
     let .Some((ticket, outcome)) = move out else {
@@ -372,7 +373,7 @@ priv fn respond_live(
             let lat = (std.sys.Clock.now() - start) / 1000
             m.record_http(route, protocol, req.method, status, lat, permit.client_profile().client_class.clone(), permit.waf_action().as_str(), "allow")
             let log = traffic.finish(ticket, move permit, snapshot.router.config.trust, status, cost, lat, wall_ms())
-            AuditSink.emit(move log, obs)
+            audit_live(traffic, m, move log, obs)
         }
     }
 }

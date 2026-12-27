@@ -7,7 +7,7 @@ Package {
     ffi: Ffi {
         symbols: ["vp_*"]
         linux: Link {
-            c_sources: ["transport.c"]
+            c_sources: ["transport.c", "control.c"]
             c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
             libs: ["ssl", "crypto", "curl"]
         }

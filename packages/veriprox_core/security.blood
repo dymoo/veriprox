@@ -273,6 +273,9 @@ pub fn RedactedAuditLog.build(
     RedactedAuditLog { payload }
 }
 
+/// Borrow only the redacted representation for additional telemetry sinks.
+pub fn RedactedAuditLog.redacted(record: RedactedAuditLog) -> view AuditLogPayload { record.payload }
+
 /// Consume the linear audit record into compact single-line JSON (Loki/Alloy native).
 pub fn RedactedAuditLog.into_json(move record: RedactedAuditLog) -> str {
     let RedactedAuditLog { payload } = record

@@ -190,6 +190,7 @@ pub fn run_server(cfg: veriprox.core.ProxyConfig, sip_key: std.crypto.SipKey)
         let c = fork { serve_control(admin, false, rt, traffic, m) }
         let d = fork { serve_control(exporter, true, rt, traffic, m) }
         let e = fork { probe_loop(rt, traffic, m) }
+        let logs = fork { send_logs(traffic, m, cfg.observability.loki_push_url) }
         loop {
             let event = std.sys.Signals.wait(signals, .Some(250000000)) catch { _ => break }
             if event.is_some() || traffic.draining.load(.Acquire) { break }
@@ -205,6 +206,8 @@ pub fn run_server(cfg: veriprox.core.ProxyConfig, sip_key: std.crypto.SipKey)
         std.tasks.Task.join_ok(move d)
         std.tasks.Task.join_ok(move e)
         tasks.drain_with { move task => std.tasks.Task.join_ok(move task) }
+        traffic.logs.close()
+        std.tasks.Task.join_ok(move logs)
     }
     if !started { fail veriprox.io.Error.Bind }
 }

@@ -127,6 +127,9 @@ pub struct SecurityGateConfig {
     pub team_name: Option<str> = .None
     pub aud_tags: Vec<str> = []
     pub require_tunnel: bool = true
+    /// Optional operator-managed HTTPS JWKS mirror, with its own CA bundle.
+    pub jwks_url: Option<str> = .None
+    pub jwks_ca_pem_path: Option<str> = .None
 }
 
 @derive(std.Json, Eq, Show)

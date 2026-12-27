@@ -148,6 +148,11 @@ priv fn validate_route_fields(r: RouteConfig, p: str, mut out: Vec<ValidationIss
         if !valid_token(method) { issue(mut out, "$p.methods", "invalid_method", "Expected an HTTP token") }
     }
     if r.gate.r#type == "access_gated" {
+        if r.gate.jwks_url is .Some(url) {
+            if !url.starts_with("https://") || url.contains("@") || url.contains("#") || url.contains("?") || !valid_header_value(url) {
+                issue(mut out, "$p.gate.jwks_url", "invalid_url", "Use an HTTPS URL without credentials or query parameters")
+            }
+        }
         if r.gate.team_name is .Some(name) {
             if !valid_dns_name(name) || name.contains(".") || r.gate.aud_tags.contains("") {
                 issue(mut out, "$p.gate", "invalid_access", "Use one team label and nonempty Access audiences")
