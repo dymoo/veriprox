@@ -9,7 +9,6 @@ pub enum GateDecision {
 
 /// Evaluate zero-trust peer/tunnel/Access-JWT/Host==SNI gates.
 ///
-/// Mirrors `Veriprox.Security` in Lean 4 (`proofs/Veriprox/Security.lean`):
 /// - Uses ONLY the verified transport `peer_ip` via `trie.IpTable` (never `X-Forwarded-For`).
 /// - Default-deny (`403 Forbidden` / `401 Unauthorized` / `421 Misdirected Request`).
 /// - Enforces `Host == SNI` on TLS routes when `require_host_eq_sni` is enabled.

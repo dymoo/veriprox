@@ -1,7 +1,6 @@
 namespace veriprox.core
 
 /// Unambiguous body framing determined by the strict HTTP/1.1 validator.
-/// Mirrors `Veriprox.Framing.BodyFraming` in Lean 4 (`proofs/Veriprox/Framing.lean`).
 @derive(Copy, Eq, Show)
 pub enum BodyFraming {
     NoBody
@@ -48,7 +47,6 @@ pub struct ParsedHttp1Request {
 
 /// Parse and strictly validate an HTTP/1.1 request head from `raw`.
 ///
-/// Proved invariants (Lean 4 `proofs/Veriprox/Framing.lean` + `pkg/verify`):
 /// - Rejects any request carrying both `Content-Length` and `Transfer-Encoding` (CL+TE smuggling).
 /// - Rejects conflicting duplicate `Content-Length` headers.
 /// - Rejects whitespace before `:` in header names and obs-fold continuations.

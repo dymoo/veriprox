@@ -1,6 +1,6 @@
 # Veriprox Architecture, Blood Design Choices & Trusted Computing Base (TCB)
 
-`veriprox` is an agent-ready, formally verified reverse proxy, Day-0 `O(n)` WAF, anti-agent-swarm shield, native Cloudflare Tunnel control-plane & Access JWT verifier, Prometheus/OpenMetrics/Loki observability engine, and Day-1 Kubernetes ingress controller — designed idiomatically in **Blood (`v0.0.25`)** with **executable `pkg/verify` verification** and **Lean 4.14.0 proofs (`proofs/`)**.
+`veriprox` is an agent-ready, formally verified reverse proxy, Day-0 `O(n)` WAF, anti-agent-swarm shield, native Cloudflare Tunnel control-plane & Access JWT verifier, Prometheus/OpenMetrics/Loki observability engine, and Day-1 Kubernetes ingress controller — designed idiomatically in **Blood (`v0.0.25`)** with **executable `pkg/verify` verification**.
 
 ---
 
@@ -39,17 +39,14 @@ In the earlier Rust spike (commit `da97573`), keeping the proxy core Sans-IO, no
   │  7. Anti-Agent-Swarm Shield (sketch.{CountMin,HyperLogLog,Bloom},       │
   │     ratelimit.KeyedLimiter GCRA, jsonrpc MCP tool guard)                │
   │  8. Sealed `linear struct ForwardPermit` + `linear struct RedactedAuditLog` │
-  └──────────────────────────┬──────────────────────────┬───────────────────┘
-                             │                          │
-                             ▼                          ▼
-  ┌─────────────────────────────────────┐  ┌────────────────────────────────┐
-  │       Blood `pkg/verify`            │  │     Lean 4 (`proofs/`)         │
-  │  Spec.explore (BFS safety)          │  │  26 theorems, 0 sorrys         │
-  │  Spec.refine_out (real step_conn)   │  │  Framing | Canonical | Gates   │
-  │  Spec.liveness (Tarjan SCC)         │  │  WAF | Swarm | StateMachine    │
-  │  verify.assert_all_break (4 mutants)│  └────────────────────────────────┘
-  │  verify.property (shrinking Tape)   │
-  └─────────────────────────────────────┘
+  └──────────────────────────┬───────────────────────────────────────────────┘
+                             ▼
+    pkg/verify     explore + fold       finite state checks
+                   refine_out           model vs step_conn
+                   liveness             eventual progress under fairness
+                   assert_all_break     mutation checks
+                   linearizable         recorded concurrent histories
+                   compare + property   sampled inputs with shrinking
 ```
 
 ### Key Blood Primitives Exploited
@@ -109,7 +106,7 @@ In the earlier Rust spike (commit `da97573`), keeping the proxy core Sans-IO, no
 
 | Layer | Trust / Verification Status | Honest Notes & Gaps |
 |---|---|---|
-| `veriprox_core` (`caps: []`) | **Verified 3 ways**: Blood `caps: []` + sealed `linear` types + `pkg/verify` (`explore`, `refine_out`, `liveness`, `breaks`, `property`) + Lean 4 (26 theorems, 0 `sorry`s) | Zero host capabilities, zero FFI, zero `unsafe`. |
+| `veriprox_core` (`caps: []`) | **Checked by Blood**: Blood `caps: []` + sealed `linear` types + `pkg/verify` (`explore`, `refine_out`, `liveness`, `breaks`, `property`) | Zero host capabilities, zero FFI, zero `unsafe`. |
 | `veriprox_tunnel`, `veriprox_k8s`, `veriprox_server`, `veriprox_bench` | Pure Blood (zero C FFI, zero `unsafe`), tested via deterministic zero-socket effect layers + live TCP smoke/benchmarks | Subject to Blood `v0.0.25` pre-alpha ownership-checker limitations (`.github/SECURITY.md`). |
 | Blood `std.crypto`, `pkg/tls`, `pkg/jwt`, `pkg/http` | **TCB — UNAUDITED PRE-ALPHA** | Blood explicitly warns not to use its built-in crypto/TLS for production internet traffic; front with an audited TLS terminator (Caddy/nginx/HAProxy/Cloudflare) or audited native crypto library. |
 | HTTP/3 (QUIC) & Pinned Upstream mTLS | **Gap in pure-Blood zero-FFI profile** | Blood's `pkg/http/h3` + `pkg/quic` requires native `libngtcp2` + OpenSSL 3.5+ (`allow_ffi: true`) and is omitted from the default zero-FFI workspace; Blood's `pkg/tls` does not yet support client-certificate mTLS. `Alt-Svc` advertisement and CRD/config schema are preserved. |

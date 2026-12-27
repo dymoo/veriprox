@@ -29,7 +29,6 @@ pub const MAX_TARGET_LEN: u64 = 8192
 
 /// Single-pass `O(n)` bounded anti-evasion canonicalizer.
 ///
-/// Mirrors `Veriprox.Canonical` in Lean 4 (`proofs/Veriprox/Canonical.lean`):
 /// - Rejects NUL (`\0` / `%00`), backslashes (`\` / `%5c`), and ASCII CTLs.
 /// - Rejects malformed `%` sequences and double-encoding (`%25xx`).
 /// - Rejects encoded path separators (`%2f` / `%2F`) and root-escaping `..` traversal.

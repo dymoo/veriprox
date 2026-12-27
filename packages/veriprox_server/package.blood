@@ -8,6 +8,7 @@ Package {
     src: "."
     entry: "veriprox.server.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_deps: [Dep { name: "verify", source: .Blood }]
     deps: [
         Dep { name: "veriprox_core" }
         Dep { name: "veriprox_tunnel", caps: [.Clock] }

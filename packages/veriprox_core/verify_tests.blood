@@ -3,8 +3,7 @@ namespace veriprox.core
 // ============================================================================
 // Blood `pkg/verify` Formal Verification Suite (`caps: []`)
 //
-// Bridges the gap between our Lean 4 mathematical proofs (`proofs/`) and
-// executable Blood code by proving:
+// Checks a bounded state space and samples parser properties.
 //   1. Exhaustive BFS State-Space Safety (`Spec.explore` -> `Proof.Proved`)
 //   2. Executable Code-to-Model Refinement (`Spec.refine_out` on real `step_conn`)
 //   3. Temporal Liveness under Fairness (`Spec.liveness` -> slot reclamation)
@@ -93,8 +92,7 @@ impl verify.Model<ConnState, ModelAct> for ProxyConnModel {
     }
 
     fn step(m: Self, s: ConnState, a: ModelAct) -> Option<ConnState> {
-        let ev = model_act_to_event(a)
-        let (next, action) = step_conn(s, ev)
+        let (next, action) = model_transition(s, a)
         if action is .InvalidTransition { return .None }
 
         // Planted security mutants for `verify.breaks` mutation testing:
@@ -258,7 +256,7 @@ test "pkg/verify: exhaustive BFS safety proof + executable refinement + temporal
         .{ name: "veriprox_conn_refine" },
         { s: ConnState => s },
         { prev: ConnState, a: ModelAct, code: RealConnSut =>
-            let (_, expected_act) = step_conn(prev, model_act_to_event(a))
+            let (_, expected_act) = model_transition(prev, a)
             code.last_action == expected_act
         },
     )
@@ -299,7 +297,7 @@ test "pkg/verify: shrinking property tests for CL+TE smuggling, canonicalizer, r
         let raw_seg = t.ascii(20)
         let target = "/$raw_seg"
         match try canonicalize_target(target) {
-            .Ok(c) => c.path.starts_with("/") && !c.path.contains("..") && !c.path.contains(r"\")
+            .Ok(c) => c.path.starts_with("/") && !c.path.split("/").contains("..") && !c.path.contains(r"\")
             .Err(_) => true
         }
     }
@@ -345,4 +343,179 @@ test "pkg/verify: Mermaid stateDiagram-v2 projection from @derive(verify.Statech
     assert diagram.contains("[*] --> ReadingHead")
     assert diagram.contains("ReadingHead --> AwaitingUpstream")
     assert diagram.contains("Closed --> [*]")
+}
+
+/// Independent transition table for generated actions. Rebuild the expected
+/// state from scratch. Never consult the implementation for expected outputs.
+priv fn model_transition(s: ConnState, a: ModelAct) -> (ConnState, ConnAction) {
+    let idle = ConnState {
+        requests_served: s.requests_served,
+        keep_alive: s.keep_alive,
+        ..ConnState.init(s.max_requests)
+    }
+    let closed = ConnState { phase: .Closed, ..idle }
+    match a {
+        .AcceptValidKeepAlive(t) | .AcceptValidClose(t) => {
+            let busy = ConnState {
+                phase: .AwaitingUpstream,
+                active_tenant: t,
+                keep_alive: a is .AcceptValidKeepAlive(_),
+                in_flight_slot: true,
+                gate_verified: true,
+                waf_verified: true,
+                headers_scrubbed: true,
+                ..idle
+            }
+            (busy, .ForwardUpstream { tenant_id: t })
+        }
+        .RejectBadGate | .RejectBadWaf | .RejectUnscrubbed => (closed, .SendErrorAndClose { status: 403 })
+        .RejectFraming => (closed, .SendErrorAndClose { status: 400 })
+        .CompleteUpstream => {
+            let n = s.requests_served + 1
+            let reuse_conn = s.keep_alive && n < s.max_requests
+            let next = if reuse_conn { idle } else { closed }
+            (ConnState { requests_served: n, ..next }, .CompleteResponse { reuse_conn })
+        }
+        .ResetUpstream | .ClientClose => (closed, .CloseConn)
+    }
+}
+
+/// Two interchangeable clients contend for one upstream. Exchanging clients
+/// never renames the tenant on a connection.
+@derive(Copy, Eq, Hash, Show)
+priv struct PairState {
+    priv left: ConnState
+    priv right: ConnState
+    priv slots: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct PairOp {
+    priv right: bool
+    priv act: ModelAct
+}
+
+@derive(Copy)
+priv struct PairModel {}
+
+impl verify.Model<PairState, PairOp> for PairModel {
+    fn init(_m: Self, mut out: Vec<PairState>) {
+        out.push(PairState { left: ConnState.init(2), right: ConnState.init(2), slots: 0 })
+    }
+
+    fn actions(_m: Self, s: PairState, mut out: Vec<PairOp>) {
+        for right in [false, true] {
+            let client = if right { s.right } else { s.left }
+            let ops: Vec<ModelAct> = []
+            verify.Model.actions(ProxyConnModel {}, client, mut ops)
+            for a in ops {
+                if s.slots > 0 && (a is .AcceptValidKeepAlive(_) | .AcceptValidClose(_)) { continue }
+                out.push(PairOp { right, act: a })
+            }
+        }
+    }
+
+    fn step(_m: Self, s: PairState, a: PairOp) -> Option<PairState> {
+        let current = if a.right { s.right } else { s.left }
+        let (next, output) = step_conn(current, model_act_to_event(a.act))
+        let slots = if output is .ForwardUpstream { .. } {
+            s.slots + 1
+        } else if current.in_flight_slot {
+            s.slots - 1
+        } else { s.slots }
+        if a.right {
+            .Some(PairState { right: next, slots, ..s })
+        } else {
+            .Some(PairState { left: next, slots, ..s })
+        }
+    }
+
+    fn check(_m: Self, s: PairState, mut broken: Vec<verify.FailureId>) {
+        let held: u64 = 0
+        for c in [s.left, s.right] {
+            verify.Model.check(ProxyConnModel {}, c, mut broken)
+            if c.in_flight_slot { held += 1 }
+        }
+        if s.slots != held || held > 1 {
+            broken.push(verify.FailureId.invariant("pair", .Custom("capacity")))
+        }
+    }
+}
+
+priv fn client_key(c: ConnState) -> u64 {
+    let phase: u64 = match c.phase {
+        .ReadingHead => 0
+        .AwaitingUpstream => 1
+        .StreamingResponse => 2
+        .Closed => 3
+    }
+    ((c.requests_served * 4 + phase) * 3 + c.active_tenant) * 2 + (if c.keep_alive { 1 } else { 0 })
+}
+
+impl verify.Symmetric<PairState> for PairModel {
+    fn canonical(_m: Self, s: PairState) -> PairState {
+        if client_key(s.left) > client_key(s.right) {
+            PairState { left: s.right, right: s.left, ..s }
+        } else { s }
+    }
+}
+
+test "pkg/verify: folded and exact two-client models preserve the shared slot" {
+    let spec = verify.spec<PairModel, PairState, PairOp>(PairModel {})
+    let exact = spec.explore(.{ name: "pair_exact", deadlock: false })
+    let folded = spec.fold().explore(.{ name: "pair_folded", deadlock: false })
+    assert folded.is_exhausted() && exact.is_exhausted()
+    assert folded.states_len() < exact.states_len()
+    assert folded.states_len() * 2 >= exact.states_len()
+}
+
+priv fn generated_path(mut t: std.Tape) -> str {
+    let parts = ["", ".", "docs", "v1", "%41", "x%20y", "a..b", "..", "%2e", "%2e%2e"]
+    let path: str = "/"
+    for _ in 0..t.uint_span(1, 8) {
+        path.push("/")
+        path.push(parts[t.uint_span(0, parts.len() - 1)])
+    }
+    path
+}
+
+priv fn reference_path(path: str) -> Option<str> {
+    let decoded = path.replace("%41", "A").replace("%20", " ").replace("%2e", ".")
+    let parts: Vec<str> = []
+    for part in decoded.split("/") {
+        if part == ".." { return .None }
+        if !part.is_empty() && part != "." { parts.push(part.clone()) }
+    }
+    let tail = std.text.join(parts, "/")
+    .Some("/$tail")
+}
+
+test "pkg/verify: compare canonical paths and WAF dispatch with independent oracles" {
+    verify.compare<str, Option<str>>(
+        .{ name: "canonical_paths", seed: 2901, trials: 512 },
+        { mut t: std.Tape => generated_path(mut t) },
+        { path: str => match try canonicalize_target(path) {
+            .Ok(c) => .Some(c.path)
+            .Err(_) => .None
+        } },
+        { path: str => reference_path(path) },
+    )
+    verify.compare<str, bool>(
+        .{ name: "waf_dispatch", seed: 8129, trials: 256 },
+        { mut t: std.Tape =>
+            let tokens = ["", "readme", "docs.txt", "document.cookie", "a-b", "information_schema", "onload=", "<svg>", "api"]
+            let n = t.uint_span(0, tokens.len() - 1)
+            "item${t.uint_span(1, 12)}${tokens[n]}"
+        },
+        { body: str =>
+            let cfg = default_standalone_config("127.0.0.1:8000")
+            let target = canonicalize_target("/") catch { _ => return false }
+            let profile = profile_client("GET", 1, [], .None)
+            evaluate_waf(cfg.waf, cfg.routes[0], target, [], body, profile, 0).score > 0
+        },
+        { body: str =>
+            body.contains("document.cookie") || body.contains("information_schema")
+                || body.contains("onload=") || body.contains("<svg>")
+        },
+    )
 }

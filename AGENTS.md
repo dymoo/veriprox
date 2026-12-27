@@ -1,6 +1,6 @@
 # Veriprox Agent Guide
 
-`veriprox` is written in **Blood** (`v0.0.25`) with formal proofs in **Lean 4** (`proofs/`) and executable state-space / refinement / mutation verification via Blood's **`pkg/verify`**.
+`veriprox` is written in **Blood** (`v0.0.25`) with executable state-space / refinement / mutation verification via Blood's **`pkg/verify`**.
 
 ## Required Reading Before Editing `.blood` Files
 
@@ -13,7 +13,6 @@ Read [.agents/skills/blood/SKILL.md](.agents/skills/blood/SKILL.md) (mirrored at
 - `packages/veriprox_k8s/` — Day-1 Kubernetes CRD (`EdgePolicy`, `WafPolicy`, `TunnelRoute`) compiler, YAML emitter (`pkg/yaml`), and `http.Client` API watcher (tested zero-socket via `http.Client.Stub`).
 - `packages/veriprox_server/` — Binary entry (`veriprox.server.main`), `@derive(http.Api)` Admin API, `:2020/metrics` Prometheus/OpenMetrics exporter (`pkg/metrics`), Loki-native JSON logging, upstream pool, and HTTP proxy listener.
 - `packages/veriprox_bench/` — Pure-Blood keep-alive origin and concurrent load generator.
-- `proofs/` — Lean 4.14.0 mathematical proofs (zero `sorry`s; verify with `cd proofs && lake build`).
 
 ## Commands
 
@@ -23,7 +22,6 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood test                       # Inner loop (unit + property + pkg/verify model checks)
 blood check && blood lint        # Finish gate
 blood build veriprox.server.main -o ./veriprox
-cd proofs && lake build          # Verify Lean 4 proofs
 ```
 
 ## Public Repo Hygiene (Strict)

@@ -142,7 +142,7 @@ pub fn waf_prefilter_is_clean(input: [u8]) -> bool {
     for i in 0..input.len() {
         let b = input[i]
         match b {
-            ' ' | ':' | '\'' | '"' | '<' | '>' | ';' | '`' | '$' | '|' | '(' | ')' | '{' | '}' | '\\' | '=' | '-' => return false
+            ' ' | ':' | '\'' | '"' | '<' | '>' | ';' | '`' | '$' | '|' | '(' | ')' | '{' | '}' | '\\' | '=' | '-' | '.' | '_' | '%' | '+' | '\t' | '\r' | '\n' => return false
             _ => ()
         }
     }
@@ -490,14 +490,13 @@ pub fn evaluate_waf(
     let inspect_cap = std.num.min(body.len(), global_cfg.max_inspect_bytes)
     let body_text = (try std.text.from_utf8_slice(body[0..inspect_cap])).ok() ?? ""
 
-    let all_clean = waf_prefilter_is_clean(canonical.path)
-        && waf_prefilter_is_clean(canonical.raw_query)
-        && waf_prefilter_is_clean(body[0..inspect_cap])
-        && !contains_ascii_icase(canonical.path, "/etc/passwd")
-        && !contains_ascii_icase(canonical.path, "/etc/shadow")
-        && !contains_ascii_icase(canonical.path, "/proc/self/")
-        && !contains_ascii_icase(canonical.raw_query, "169.254.169.254")
-        && !contains_ascii_icase(body_text, "169.254.169.254")
+    let all_clean = clean_surface(canonical.path) && clean_surface(body_text)
+    for pair in canonical.query_params {
+        if !clean_surface(pair.name) || !clean_surface(pair.value) {
+            all_clean = false
+            break
+        }
+    }
 
     if !all_clean {
         inspect_text_surface(canonical.path, mut signals, mut score)
@@ -514,7 +513,7 @@ pub fn evaluate_waf(
     for hi in 0..headers.len() {
         let h = headers[hi]
         if eq_ascii_icase(h.name, "user-agent") || eq_ascii_icase(h.name, "referer") {
-            if !waf_prefilter_is_clean(h.value) {
+            if !clean_surface(h.value) {
                 inspect_text_surface(h.value, mut signals, mut score)
             }
         }
@@ -554,6 +553,15 @@ pub fn evaluate_waf(
         signals,
         short_circuited_clean: all_clean && signals.is_empty(),
     }
+}
+
+// The simple byte filter handles punctuation. Check literal path patterns on
+// every decoded surface, including query keys, without allocating.
+priv fn clean_surface(text: str) -> bool {
+    waf_prefilter_is_clean(text)
+        && !contains_ascii_icase(text, "/etc/passwd")
+        && !contains_ascii_icase(text, "/etc/shadow")
+        && !contains_ascii_icase(text, "/proc/self/")
 }
 
 priv fn inspect_text_surface(text: str, mut signals: Vec<WafSignal>, mut score: u32) {

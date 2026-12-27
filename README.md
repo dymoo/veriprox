@@ -1,10 +1,8 @@
-# Veriprox (Blood + Lean 4)
+# Veriprox
 
-An **agent-ready, formally verified reverse proxy, Day-0 `O(n)` WAF, anti-agent-swarm shield, native Cloudflare Tunnel client, Prometheus/Loki telemetry exporter, and Day-1 Kubernetes ingress controller** — architected idiomatically in **[Blood](https://github.com/anomalyco/blood) (`v0.0.25`)** with **executable state-space / refinement / mutation verification (`pkg/verify`)** and **Lean 4.14.0 proofs (`proofs/`, 26 theorems, 0 `sorry`s)**.
+Veriprox is a reverse proxy written in [Blood](https://github.com/anomalyco/blood) v0.0.25. It separates request policy from network I/O, exposes a JSON admin API and checks finite models with Blood's `pkg/verify`.
 
-> [!WARNING]
-> **Pre-alpha / Research & Engineering Spike Notice:** Blood (`v0.0.25`) is early pre-alpha, its ownership checker has known pre-alpha gaps, and Blood's built-in cryptography and TLS (`std.crypto`, `pkg/tls`, `pkg/jwt`, `pkg/http`) are **unaudited — do not terminate production internet TLS directly with Blood yet**. See the honest [Trusted Computing Base & Gaps](#trusted-computing-base--honest-gaps) section below.
-> *(The earlier zero-`unsafe` Rust + Lean 4 spike remains preserved in git history at commit `da97573`.)*
+The Rust spike is archived at `da97573`. The former Lean model is available at `df35ed1`. Active checks run in Blood. They cover bounded models and selected histories and inputs. They do not prove the whole proxy correct.
 
 ---
 
@@ -16,7 +14,7 @@ Rewriting `veriprox` from scratch in Blood unlocked architectural guarantees tha
 |---|---|---|
 | **Compile-time Capability Boundaries (`caps: []`, `needs { ... }`, `provide { ... }`, `Grant`)** | `packages/veriprox_core/package.blood` declares `caps: []` | The compiler **statically proves** the parser, canonicalizer, router, gates, WAF, swarm shield, profiler, and redactor cannot perform disk I/O, network I/O, clock reads, env lookups, stdio, or FFI. |
 | **Sealed `linear struct` Capability Tokens** | `ForwardPermit`, `PipelineRejection`, `RedactedAuditLog`, `StickyUpstreamConn` | Blood seals construction & destructuring of `linear struct`s to their home namespace (`veriprox.core`). Upstream forwarders **cannot** bypass security gates/WAF/scrubbing, **cannot** leak swarm concurrency slots or keep-alive `Fd`s, and `AuditSink` **cannot** log unredacted headers/queries. |
-| **Native Formal Verification (`pkg/verify`)** | `packages/veriprox_core/verify_tests.blood` | Closes the code-vs-spec gap alongside Lean 4: exhaustive BFS safety (`Spec.explore`), **executable refinement against real `step_conn` (`Spec.refine_out`)**, Tarjan SCC temporal liveness (`Spec.liveness`), **fail-first mutation gate (`verify.assert_all_break` catching 4/4 planted security bugs)**, shrinking `std.Tape` property tests (`verify.property`), and `@derive(verify.Statechart)` Mermaid output. |
+| **Native Formal Verification (`pkg/verify`)** | `packages/veriprox_core/verify_tests.blood` | Checks include exhaustive BFS safety (`Spec.explore`), **executable refinement against real `step_conn` (`Spec.refine_out`)**, Tarjan SCC temporal liveness (`Spec.liveness`), **fail-first mutation gate (`verify.assert_all_break` catching 4/4 planted security bugs)**, shrinking `std.Tape` property tests (`verify.property`), and `@derive(verify.Statechart)` Mermaid output. |
 | **Effect-Driven Zero-Socket Testing** | `Upstream`, `AuditSink`, `AccessJwks`, `TunnelTransport`, `http.Client`, `std.sys.MemFs`, `std.sys.Clock.Fixed`, `std.sys.Stdio.Capture`, `http.Call.Loopback` | Entire Admin API, K8s API reconciler, CF Tunnel HA connector, WAF, Swarm Shield, CLI, and proxy contract suite execute deterministically in milliseconds with **zero sockets and zero disk I/O**. |
 | **Compile-Time `@derive` Codegen** | `@derive(http.Api)`, `@derive(std.Json)`, `@derive(cli.Command)` | One `service AdminApi` declaration generates the HTTP router, JSON codecs, `http.Status` error mapping, typed `AdminApi.Http.Client`, and loopback test harness. |
 | **First-Party Pure (`caps: []`) Infrastructure Packages** | `pkg/trie`, `pkg/sketch`, `pkg/ratelimit`, `pkg/metrics`, `pkg/jsonrpc`, `pkg/jwt`, `pkg/yaml` | Replaced linear CIDR scans with `trie.IpTable` + `trie.RadixMap`, hand-rolled sketches with `sketch.{CountMin,HyperLogLog,Bloom,Kll}`, custom rate limiters with 128-bit rational `ratelimit.KeyedLimiter`, custom Prom text builders with lock-free 32-stripe `metrics.Registry`, and custom JSON-RPC scanners with zero-alloc `jsonrpc.parse_request_view`. |
@@ -51,7 +49,6 @@ veriprox/
 │   ├── veriprox_k8s/                # EdgePolicy/WafPolicy/TunnelRoute CRDs, pkg/yaml emitter, http.Client watcher
 │   ├── veriprox_server/             # Binary (veriprox.server.main): proxy, @derive(http.Api) Admin, :2020/metrics
 │   └── veriprox_bench/              # Pure-Blood keep-alive origin & concurrent KLL-quantile load generator
-├── proofs/                          # Lean 4.14.0 proofs (26 theorems, 0 sorrys)
 ├── k8s/                             # Hardened Kustomize pack, CRDs, ServiceMonitor, PrometheusRule, Grafana
 ├── examples/standalone.json         # Sanitized canonical JSON config (RFC 2606 / RFC 5737)
 ├── benches/run_benchmarks.sh        # Reproducible local benchmark vs Caddy v2.11.9
@@ -60,13 +57,12 @@ veriprox/
 
 ---
 
-## Verification Status (3 Independent Layers)
+## Verification
 
 | Verification Layer | Command | Result |
 |---|---|---|
-| **Blood Unit, `@budget(max_heap_allocs: 0)`, Zero-Socket E2E & `pkg/verify` Formal Suite** | `blood test` | **22/22 passed** (0 failed, 0 refused): includes `Spec.explore` (`Proof.Proved`), `Spec.refine_out` against real `step_conn`, `Spec.liveness`, `verify.assert_all_break` (4/4 planted security bugs caught), shrinking `std.Tape` property tests, `@derive(http.Api)` Admin loopback, `http.Client.Stub` K8s reconciler, and `TunnelTransport.MockEdge` + Ed25519 JWT tests. |
+| **Blood Unit, `@budget(max_heap_allocs: 0)`, Zero-Socket E2E & `pkg/verify` Formal Suite** | `blood test` | See [verification scope](docs/VERIFICATION.md). (0 failed, 0 refused): includes `Spec.explore` (`Proof.Proved`), `Spec.refine_out` against real `step_conn`, `Spec.liveness`, `verify.assert_all_break` (4/4 planted security bugs caught), shrinking `std.Tape` property tests, `@derive(http.Api)` Admin loopback, `http.Client.Stub` K8s reconciler, and `TunnelTransport.MockEdge` + Ed25519 JWT tests. |
 | **Blood Type, Ownership, Capability (`caps: []`) & Lint Checks** | `blood check && blood lint` | **`ok: check`**, **0 lint errors**. |
-| **Lean 4.14.0 Mathematical Proofs** | `cd proofs && lake build` | **26/26 theorems proved, 0 `sorry`s** covering framing, canonicalization, peer/Access gates, identity-header scrubbing, log redaction, WAF bounds, anti-swarm invariants, and keep-alive tenant isolation. |
 
 ---
 
@@ -110,8 +106,6 @@ blood build veriprox.bench.main -o ./veriprox-bench
 # 5. Run live proxy + :2019 Admin API + :2020/metrics Prometheus exporter
 ./veriprox --config examples/standalone.json --serve
 
-# 6. Verify Lean 4 proofs (requires elan / Lean 4.14.0)
-(cd proofs && lake build)
 ```
 
 ---

@@ -478,8 +478,7 @@ pub fn evaluate_request_pipeline(
 }
 
 // ============================================================================
-// Pure Sans-IO Connection State Machine (1:1 correspondence with Lean 4
-// `proofs/Veriprox/StateMachine.lean` & verified directly via `pkg/verify`!)
+// Pure connection state machine, checked against an independent finite model.
 // ============================================================================
 
 @derive(Copy, Eq, Hash, Show)

@@ -1,0 +1,108 @@
+namespace veriprox.server
+
+/// Sequential oracle for one shared route and one principal, a single slot
+/// and a non-refilling budget of three requests during the observed history.
+@derive(Copy, Eq, Hash, Show)
+priv struct BudgetState {
+    priv owner: Option<u16> = .None
+    priv credits: u64 = 3
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum BudgetOp {
+    Acquire(u16, bool)
+    Release(u16)
+}
+
+@derive(Copy)
+priv struct BudgetSpec {}
+
+impl verify.Model<BudgetState, BudgetOp> for BudgetSpec {
+    fn init(_m: Self, mut out: Vec<BudgetState>) { out.push(BudgetState {}) }
+    fn actions(_m: Self, s: BudgetState, mut out: Vec<BudgetOp>) {
+        for i in 0..4 {
+            out.push(.Acquire(i.to_u16(), s.owner.is_none() && s.credits > 0))
+        }
+        if s.owner is .Some(c) { out.push(.Release(c)) }
+    }
+    fn step(_m: Self, s: BudgetState, a: BudgetOp) -> Option<BudgetState> {
+        match a {
+            .Acquire(c, ok) => {
+                if ok != (s.owner.is_none() && s.credits > 0) { return .None }
+                if !ok { return .Some(s) }
+                .Some(BudgetState { owner: .Some(c), credits: s.credits - 1 })
+            }
+            .Release(c) => {
+                if s.owner != .Some(c) { return .None }
+                .Some(BudgetState { owner: .None, ..s })
+            }
+        }
+    }
+}
+
+impl verify.Named<BudgetOp> for BudgetSpec {
+    fn action_name(_m: Self, op: BudgetOp) -> str {
+        match op {
+            .Acquire(_, true) => "admit"
+            .Acquire(_, false) => "refuse"
+            .Release(_) => "release"
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "pkg/verify: concurrent slot and budget histories linearize against a sequential oracle" {
+    let spec = verify.spec<BudgetSpec, BudgetState, BudgetOp>(BudgetSpec {})
+    for round in 0..4 {
+        let shield = veriprox.core.SwarmShield.new(make_test_sip(), round)?
+        let shared = std.sync.Mutex.new(move shield)
+        let clock = std.sync.Atomic.new<u64>(1)
+        let cfg = veriprox.core.SwarmConfig {
+            enabled: true,
+            max_in_flight: 1,
+            max_principal_in_flight: 1,
+            loop_detect_max_repeats: 0,
+            principal_budget_per_window: 3,
+        }
+        let workers = provide { std.tasks.PoolTasks } {
+            let n = std.num.clamp(std.tasks.Tasks.carrier_limit(), 1, 4)
+            let barrier = std.sync.Barrier.new(n)
+            std.tasks.run_workers(n) { w =>
+                let c = w.to_u16()
+                let log: Vec<verify.Call<BudgetOp>> = []
+                let _ = barrier.wait()
+                for _ in 0..5 {
+                    let inv = clock.fetch_add(1, .SeqCst)
+                    let ok = shared.with { mut state =>
+                        let (_, held) = state.check_and_acquire("docs", cfg, "principal", "GET", "/", [], 1000)
+                        held
+                    }
+                    let end = clock.fetch_add(1, .SeqCst)
+                    log.push(verify.Call.completed<BudgetOp>(c, inv, end, 0, .Acquire(c, ok)))
+                    if ok {
+                        let begin = clock.fetch_add(1, .SeqCst)
+                        shared.with { mut state =>
+                            state.release_and_charge("docs", "principal", true, 200, 0)
+                        }
+                        let done = clock.fetch_add(1, .SeqCst)
+                        log.push(verify.Call.completed<BudgetOp>(c, begin, done, 0, .Release(c)))
+                    }
+                }
+                log
+            }
+        }
+        let calls: Vec<verify.Call<BudgetOp>> = []
+        for history in workers {
+            for call in history { calls.push(call.clone()) }
+        }
+        spec.linearizable(calls, .{ name: "shared_swarm", max_configs: 250000 })
+        let result = std.sync.Mutex.into_inner(move shared)
+        assert result.snapshot().in_flight_total == 0
+        assert result.snapshot().budget_denials > 0
+    }
+    let impossible: Vec<verify.Call<BudgetOp>> = [
+        verify.Call.completed<BudgetOp>(0, 1, 3, 0, .Acquire(0, true)),
+        verify.Call.completed<BudgetOp>(1, 2, 4, 0, .Acquire(1, true)),
+    ]
+    assert spec.try_linearizable(impossible, name: "double_admission", max_configs: 256, shrink_replays: 8) is .Violated { .. }
+}

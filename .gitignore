@@ -7,9 +7,6 @@ target/
 *.ll
 *.bc
 
-# Lean 4 build cache
-proofs/.lake/
-
 # OS / editor noise
 .DS_Store
 *.swp
