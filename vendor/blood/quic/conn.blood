@@ -847,3 +847,11 @@ pub fn Connection.server_name(c: Connection) -> Option<str> needs { Native } {
     if n <= 0 { return .None }
     (try std.bytes.to_str(buf.view_of()[0..n.to_u64()])).ok()
 }
+
+// Veriprox extension. Consume the assembled TLS handshake once.
+pub fn Connection.take_profile(mut c: Connection) -> std.bytes.Bytes needs { Native } {
+    let buf = std.bytes.Bytes.zeroed(65540)
+    let n = Native.take_profile(c.ptr, mut buf.slice_mut(0, 65540))
+    buf.truncate(n.to_u64())
+    buf
+}

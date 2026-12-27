@@ -192,11 +192,18 @@ pub fn parse_tls_client_hello(raw: [u8]) -> Option<TlsClientHello> {
     })
 }
 
+pub fn parse_quic_client_hello(record: [u8]) -> Option<TlsClientHello> {
+    let ch = parse_tls_client_hello(record) ?? return .None
+    ch.protocol = 'q'
+    if ch.ja4.starts_with("t") { ch.ja4 = "q${ch.ja4[1..]}" }
+    .Some(ch)
+}
+
 /// Compute HTTP JA4H fingerprint from method, HTTP version, and header order.
 pub fn compute_ja4h(method: str, version_minor: u8, headers: Vec<HeaderPair>) -> str {
     let m0: u8 = if method.len() >= 1 { ascii_lower_byte(method.byte(0)) } else { 'x' }
     let m1: u8 = if method.len() >= 2 { ascii_lower_byte(method.byte(1)) } else { 'x' }
-    let ver = if version_minor >= 2 { "20" } else if version_minor == 1 { "11" } else { "10" }
+    let ver = if version_minor == 3 { "30" } else if version_minor == 2 { "20" } else if version_minor == 1 { "11" } else { "10" }
 
     let has_cookie: bool = false
     let has_referer: bool = false
@@ -249,6 +256,7 @@ pub fn profile_client(
     let ja4h = compute_ja4h(method, version_minor, headers)
     let ja4 = match tls_hello {
         .Some(ch) => ch.ja4.clone()
+        .None if version_minor == 3 => "quic_unknown"
         .None => "plain_tcp"
     }
     let sni: Option<str> = match tls_hello {

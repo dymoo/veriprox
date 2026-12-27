@@ -140,7 +140,7 @@ pub struct Ticket {
     priv shard: u64
 }
 
-pub fn Traffic.evaluate(t: Traffic, s: Snapshot, req: veriprox.core.IncomingRequest, idx: Option<u64>)
+pub fn Traffic.evaluate(t: Traffic, m: ProxyMetrics, s: Snapshot, req: veriprox.core.IncomingRequest, idx: Option<u64>)
     -> Option<(Ticket, Result<veriprox.core.ForwardPermit, veriprox.core.PipelineRejection>)>
 {
     let id = match idx {
@@ -152,7 +152,14 @@ pub fn Traffic.evaluate(t: Traffic, s: Snapshot, req: veriprox.core.IncomingRequ
     t.shards[shard].with { mut sh =>
         sh.refresh(s)
         let n = sh.guard_index(id) catch { _ => return .None }
-        .Some((ticket, veriprox.core.evaluate_request_pipeline(s.router, mut sh.waf, mut sh.guards[n].shield, req)))
+        let outcome = veriprox.core.evaluate_request_pipeline(s.router, mut sh.waf, mut sh.guards[n].shield, req)
+        if idx is .Some(i) {
+            for signal in sh.waf.last_signals {
+                let route = s.router.routes[i].config.id
+                let _ = try m.waf_signals_total.inc([route.clone(), signal.category.clone(), signal.fingerprint.clone()])
+            }
+        }
+        .Some((ticket, move outcome))
     }
 }
 
@@ -246,7 +253,9 @@ pub fn Traffic.traces(t: Traffic) -> Vec<veriprox.core.WafDecisionTrace> {
     let traces: Vec<veriprox.core.WafDecisionTrace> = []
     for i in 0..SHARD_COUNT {
         t.shards[i].with { sh =>
-            for item in sh.waf.traces { traces.push(item.clone()) }
+            if sh.epoch == t.epoch.load(.Acquire) {
+                for item in sh.waf.traces { traces.push(item.clone()) }
+            }
         }
     }
     traces.sort_by { a, b =>
@@ -272,7 +281,7 @@ pub fn Traffic.status(t: Traffic, m: ProxyMetrics) -> veriprox.core.SwarmStatusS
                 total.budget_denials += x.budget_denials
                 total.mcp_tool_blocks += x.mcp_tool_blocks
                 total.sketch_memory_bytes += x.sketch_memory_bytes
-                if !g.route.is_empty() {
+                if !g.route.is_empty() && sh.epoch == t.epoch.load(.Acquire) {
                     let ratio = g.shield.total_errors * 100 / std.num.max(g.shield.total_requests, 1)
                     let _ = try m.swarm_in_flight_requests.set([g.route.clone()], x.in_flight_total.to_i64())
                     let _ = try m.swarm_pressure_percent.set([g.route.clone()], ratio.to_i64())

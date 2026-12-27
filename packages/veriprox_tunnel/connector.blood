@@ -1,0 +1,73 @@
+namespace veriprox.tunnel
+
+@derive(Copy, Eq, Show)
+pub enum ConnectorError {
+    InvalidConfig
+    UnknownTunnel
+    InvalidOrigin
+    InvalidRoute
+}
+
+/// Generate the locally managed connector's allowlist. A private route
+/// never becomes public merely by appearing in a tunnel's private hosts.
+/// The official connector owns registration, credentials and QUIC failover.
+pub fn connector_config(cfg: veriprox.core.ProxyConfig, name: str) -> str fails { ConnectorError } {
+    if !veriprox.core.validate_config(cfg).ok { fail .InvalidConfig }
+    let origin = cfg.listeners.http ?? fail .InvalidOrigin
+    if !veriprox.core.is_loopback_socket(origin) { fail .InvalidOrigin }
+    let router = veriprox.core.CompiledRouter.compile(cfg) catch { _ => fail .InvalidConfig }
+    let addr = std.sys.SocketAddr.parse(origin) catch { _ => fail .InvalidOrigin }
+    if !router.is_tunnel_peer(addr.ip().text()) { fail .InvalidOrigin }
+    for t in cfg.tunnels {
+        if t.name != name { continue }
+        if !t.edge_addrs.is_empty() { fail .InvalidConfig }
+        let out = "tunnel: ${std.json.encode(t.tunnel_id)}\ncredentials-file: ${std.json.encode(t.credentials_file)}\n"
+        out.push("protocol: ${t.transport}\nha-connections: ${t.ha_connections}\nno-autoupdate: true\n")
+        if t.metrics is .Some(metrics) { out.push("metrics: ${std.json.encode(metrics)}\n") }
+        out.push("ingress:\n")
+        let seen: Set<str> = Set.new()
+        for h in t.ingress_hostnames {
+            let host = veriprox.core.to_ascii_lower(h)
+            if !seen.insert(host.clone()) { fail .InvalidRoute }
+            for private in t.private_hostnames {
+                if veriprox.core.eq_ascii_icase(host, private) { fail .InvalidRoute }
+            }
+            let selected: Option<veriprox.core.SecurityGateConfig> = .None
+            for r in cfg.routes {
+                for route_host in r.hosts {
+                    if !veriprox.core.eq_ascii_icase(host, route_host) { continue }
+                    if !(r.gate.r#type == "tunnel_only" || (r.gate.r#type == "access_gated" && r.gate.require_tunnel)) {
+                        fail .InvalidRoute
+                    }
+                    if selected is .Some(g) {
+                        if g != r.gate { fail .InvalidRoute }
+                    }
+                    selected = .Some(r.gate.clone())
+                }
+            }
+            let gate = selected ?? fail .InvalidRoute
+            let quoted = std.json.encode(host)
+            out.push("  - hostname: $quoted\n    service: http://$origin\n    originRequest:\n      httpHostHeader: $quoted\n")
+            if gate.r#type == "access_gated" {
+                let team = gate.team_name ?? fail .InvalidRoute
+                out.push("      access:\n        required: true\n        teamName: ${std.json.encode(team)}\n        audTag: ${std.json.encode(gate.aud_tags)}\n")
+            }
+        }
+        out.push("  - service: http_status:404\n")
+        return out
+    }
+    fail .UnknownTunnel
+}
+
+/// Export observed HA connections. An absent connector must never be
+/// reported as healthy based on the configured target count.
+pub fn connection_count(scrape: str) -> i64 {
+    for line in scrape.lines() {
+        if !line.starts_with("cloudflared_tunnel_ha_connections ") { continue }
+        let fields = line.split(" ")
+        if fields.len() < 2 { continue }
+        let n = std.num.parse_f64(fields[1]) catch { _ => return 0 }
+        if n >= 0.0 && n <= 1024.0 { return n.to_i64() }
+    }
+    0
+}

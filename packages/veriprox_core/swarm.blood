@@ -177,6 +177,14 @@ pub fn SwarmShield.check_and_acquire(
     } else if now_ms >= sh.window_start_ms && (now_ms - sh.window_start_ms) >= window_ms {
         sh.cost_sketch.clear()
         sh.loop_sketch.clear()
+        sh.poisoned_bloom.clear()
+        sh.poisoned_exact.clear()
+        sh.cluster_hll.clear()
+        sh.total_requests = 0
+        sh.total_errors = 0
+        // In-flight slots cross window boundaries; expired pacing keys,
+        // trap penalties and repeated-request counts do not.
+        sh.rate_limiters.clear()
         sh.window_start_ms = now_ms
     }
 
@@ -331,6 +339,7 @@ priv fn check_route_gcra(
         .Some(existing) => existing
         .None => {
             let kcfg = ratelimit.KeyedConfig.per_second(per_sec, burst)
+            kcfg.max_keys = 4096
             ratelimit.KeyedLimiter.new<u64>(kcfg) catch {
                 ratelimit.Error.InvalidConfig | ratelimit.Error.KeyLimitReached => return false
             }

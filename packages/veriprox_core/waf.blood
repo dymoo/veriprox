@@ -66,6 +66,7 @@ pub struct WafState {
     pub max_entries: u64
     pub traces: Vec<WafDecisionTrace>
     pub max_traces: u64
+    pub last_signals: Vec<WafSignal> = []
 }
 
 pub fn WafState.new(sip_key: std.crypto.SipKey, max_entries: u64, max_traces: u64) -> WafState {
@@ -123,6 +124,7 @@ pub fn WafState.behavior_bonus(st: WafState, peer_key: str) -> u32 {
 
 /// Append a redacted WAF decision trace to the bounded trace ring.
 pub fn WafState.push_trace(mut st: WafState, move trace: WafDecisionTrace) {
+    st.last_signals = trace.signals.clone()
     if st.max_traces == 0 { return }
     if st.traces.len() >= st.max_traces {
         // FIFO bounded drop of oldest half to keep amortized O(1)

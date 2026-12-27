@@ -68,6 +68,8 @@ pub struct TrustConfig {
         "pgadmin.",
         "metrics.",
     ]
+    pub redact_paths: bool = false
+    pub omit_request_headers: bool = false
     pub extra_redacted_headers: Vec<str> = []
     pub extra_redacted_query_params: Vec<str> = []
 }
@@ -92,6 +94,9 @@ pub struct TunnelConfig {
     pub tunnel_secret_env: str = "CLOUDFLARE_TUNNEL_SECRET"
     pub transport: str = "quic"
     pub edge_addrs: Vec<str> = []
+    pub ingress_hostnames: Vec<str> = []
+    pub credentials_file: str = "/etc/cloudflared/credentials.json"
+    pub metrics: Option<str> = .None
     pub ha_connections: u64 = 4
     pub private_hostnames: Vec<str> = []
 }
@@ -220,6 +225,7 @@ pub struct UpstreamConfig {
     pub override_host: Option<str> = .None
     pub preserve_original_host_header: Option<str> = .None
     pub request_headers: Vec<HeaderPair> = []
+    pub bearer_file: Option<str> = .None
     pub endpoints: Vec<str> = []
     pub keepalive: bool = true
     pub flush_immediately: bool = false
@@ -371,6 +377,19 @@ pub fn validate_config(cfg: ProxyConfig) -> ValidationReport {
     for i in 0..cfg.tunnels.len() {
         let t = cfg.tunnels[i]
         let p = "$.tunnels[$i]"
+        if t.metrics is .Some(addr) {
+            if !is_loopback_socket(addr) {
+                issue(mut issues, "$p.metrics", "unsafe_metrics_origin", "Use a loopback connector metrics address")
+            }
+        }
+        if !t.credentials_file.starts_with("/") || !valid_header_value(t.credentials_file) {
+            issue(mut issues, "$p.credentials_file", "invalid_path", "Use an absolute credentials file path")
+        }
+        for host in t.ingress_hostnames {
+            if !valid_dns_name(host) || t.private_hostnames.contains(host) || matches_never_public(host, cfg.trust.never_public_hosts) {
+                issue(mut issues, "$p.ingress_hostnames", "invalid_ingress_host", "Only explicit eligible hosts can join connector ingress")
+            }
+        }
         if t.name.is_empty() {
             issues.push(ValidationIssue { path: "$p.name", code: "empty_name", message: "tunnel name must not be empty" })
         } else if !seen_tunnels.insert(t.name.clone()) {

@@ -1,8 +1,13 @@
 namespace veriprox.server
 
+priv struct QuicPeer {
+    priv count: u64 = 0
+    priv hello: Option<veriprox.core.TlsClientHello>
+}
+
 priv fn h3_input(
     mut server: vp_h3.Server, mut streams: Streams, move event: vp_h3.ServerEvent,
-    jobs: std.sync.Channel<StreamJob>, mut peers: Map<u64, u64>, traffic: Traffic, m: ProxyMetrics,
+    jobs: std.sync.Channel<StreamJob>, mut peers: Map<u64, QuicPeer>, traffic: Traffic, m: ProxyMetrics,
 ) needs { quic.Native, std.sys.Net, std.sys.Clock } {
     match move event {
         .PeerConnected { conn_id, .. } => {
@@ -15,15 +20,17 @@ priv fn h3_input(
                 let _ = try server.close_conn(conn_id, 0x107, "connection capacity")
                 return
             }
-            peers.insert(conn_id, 0)
+            let record = server.take_profile(conn_id)
+            let hello = veriprox.core.parse_quic_client_hello(record)
+            peers.insert(conn_id, QuicPeer { hello })
             m.active_connections.inc()
         }
         // FIN may arrive with Headers or Data. A separate Finished event
         // is emitted only for an otherwise unreported FIN.
         .Headers { conn_id, stream_id, headers, fin } => {
             let key = StreamKey { connection: conn_id, stream: stream_id.raw() }
-            let count = peers.get_cloned(conn_id) ?? return
-            if count >= streams.limits.max_keepalive_requests || traffic.draining.load(.Acquire) {
+            let peer = peers.get_cloned(conn_id) ?? return
+            if peer.count >= streams.limits.max_keepalive_requests || traffic.draining.load(.Acquire) {
                 server.cancel_stream(conn_id, stream_id, 0x10b)
                 return
             }
@@ -31,10 +38,11 @@ priv fn h3_input(
             let sni = server.server_name(conn_id) ?? ""
             let fields: Vec<veriprox.core.HeaderPair> = []
             for h in headers { fields.push(veriprox.core.HeaderPair { name: h.name.clone(), value: h.value.clone() }) }
-            if !Streams.start(mut streams, key, fields, ip, sni, .None, 3) {
+            if !Streams.start(mut streams, key, fields, ip, sni, peer.hello, 3) {
                 server.cancel_stream(conn_id, stream_id, 0x10e)
             } else {
-                peers.insert(conn_id, count + 1)
+                peer.count += 1
+                peers.insert(conn_id, move peer)
                 if fin && !Streams.dispatch(mut streams, key, jobs, "http3") { server.cancel_stream(conn_id, stream_id, 0x10b) }
             }
         }
@@ -147,7 +155,7 @@ priv fn serve_quic(
     let _ = bound.send(true)
     let streams = Streams.new(limits)
     defer Streams.close(move streams)
-    let peers: Map<u64, u64> = Map.new()
+    let peers: Map<u64, QuicPeer> = Map.new()
     let stopping: Option<u64> = .None
     loop {
         if traffic.draining.load(.Acquire) {

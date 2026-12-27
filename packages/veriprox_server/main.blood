@@ -15,6 +15,9 @@ pub struct CliArgs {
     @cli.Command(help: "Print self-verified Kubernetes CRD YAML bundle (EdgePolicy, WafPolicy, TunnelRoute)")
     pub k8s_crds: bool
 
+    @cli.Command(help: "Render official cloudflared ingress for one named tunnel")
+    pub cloudflared_config: str = ""
+
     @cli.Command(help: "Explain route/gate decision for --explain-host + --explain-path")
     pub explain_host: str = ""
 
@@ -94,6 +97,15 @@ pub fn run_cli_command(args: CliArgs) -> u8
         let report = veriprox.core.validate_config(cfg)
         let _ = try std.sys.Stdio.write_out("${std.json.encode(report)}\n")
         return if report.ok { 0 } else { 1 }
+    }
+
+    if !args.cloudflared_config.is_empty() {
+        let text = veriprox.tunnel.connector_config(cfg, args.cloudflared_config) catch { e => {
+            std.sys.Stdio.eprintln("unable to generate connector configuration: $e")
+            return 1
+        } }
+        let _ = try std.sys.Stdio.write_out(text)
+        return 0
     }
 
     if !args.explain_host.is_empty() {

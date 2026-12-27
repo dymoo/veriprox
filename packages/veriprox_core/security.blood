@@ -257,8 +257,8 @@ pub fn RedactedAuditLog.build(
         ts_ms,
         route_id: route_id.clone(),
         method: method.clone(),
-        path: path.clone(),
-        redacted_query: redact_query_string(raw_query, trust.extra_redacted_query_params),
+        path: if trust.redact_paths { "[REDACTED]" } else { path.clone() },
+        redacted_query: if trust.redact_paths { "" } else { redact_query_string(raw_query, trust.extra_redacted_query_params) },
         status,
         peer_ip: peer_ip.clone(),
         client_class: client_class.clone(),
@@ -268,7 +268,7 @@ pub fn RedactedAuditLog.build(
         waf_score,
         swarm_action: swarm_action.clone(),
         latency_us,
-        redacted_headers: redact_headers(raw_headers, trust.extra_redacted_headers),
+        redacted_headers: if trust.omit_request_headers { [] } else { redact_headers(raw_headers, trust.extra_redacted_headers) },
     }
     RedactedAuditLog { payload }
 }

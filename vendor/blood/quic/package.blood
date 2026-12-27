@@ -35,6 +35,7 @@ Package {
             "blood_quic_conn_status",
             "blood_quic_conn_alpn",
             "blood_quic_conn_sni",
+            "blood_quic_take_profile",
             "blood_quic_conn_close_reason",
             "blood_quic_conn_stats",
             "blood_quic_conn_remote_params",

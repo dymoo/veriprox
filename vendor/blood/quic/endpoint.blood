@@ -1346,3 +1346,8 @@ pub fn Server.queued(s: Server, conn_id: u64, id: StreamId) -> u64 needs { Nativ
     let state = s.peers[slot].conn.stream_state(id) catch { _ => return 0 }
     state.tx_queued_bytes
 }
+
+pub fn Server.take_profile(mut s: Server, id: u64) -> std.bytes.Bytes needs { Native } {
+    let slot = s.slot_for(id) catch { _ => return std.bytes.Bytes.new() }
+    s.peers[slot].conn.take_profile()
+}

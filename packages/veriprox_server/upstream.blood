@@ -129,6 +129,7 @@ priv fn origin_context(pin: veriprox.core.UpstreamMtlsConfig) -> veriprox.io.Tls
 pub fn check_origin_identities(cfg: veriprox.core.ProxyConfig) -> bool needs { veriprox.io.Native, std.sys.Fs } {
     for route in cfg.routes {
         if route.upstream is .Some(up) {
+            if (try read_bearer(up)).is_err() { return false }
             if up.tls_identity() is .Some(pin) {
                 let ctx = origin_context(pin) catch { _ => return false }
                 ctx.close()
@@ -206,9 +207,19 @@ priv fn origin_host(up: veriprox.core.UpstreamConfig, original: str) -> str {
     original.clone()
 }
 
+priv fn read_bearer(up: veriprox.core.UpstreamConfig) -> std.Redacted<str>
+    needs { std.sys.Fs } fails { veriprox.io.Error }
+{
+    let .Some(path) = up.bearer_file else { return std.Redacted.new("") }
+    let raw = std.sys.Fs.read_text(path) catch { _ => fail .Setup }
+    let value = raw.trim()
+    if value.is_empty() || value.len() > 8192 || !veriprox.core.valid_header_value(value) { fail .Setup }
+    std.Redacted.new(move value)
+}
+
 priv fn origin_head(
     up: veriprox.core.UpstreamConfig, req: veriprox.core.IncomingRequest, permit: veriprox.core.ForwardPermit,
-    websocket: bool, https: bool,
+    websocket: bool, https: bool, credential: std.Redacted<str>,
 ) -> std.bytes.Bytes {
     let tx = std.bytes.Bytes.with_capacity(1024)
     let target = veriprox.core.wire_target(permit.canonical_path(), permit.raw_query())
@@ -218,7 +229,7 @@ priv fn origin_head(
     let saved_host = up.preserve_original_host_header ?? ""
     for h in fields {
         let name = veriprox.core.to_ascii_lower(h.name)
-        if name == "content-length" || name == "host" || name == "expect" || name == "x-veriprox-cost"
+        if (up.bearer_file.is_some() && name == "authorization") || name == "content-length" || name == "host" || name == "expect" || name == "x-veriprox-cost"
             || name == "x-forwarded-proto" || name == "x-forwarded-host" || name == "x-forwarded-for"
             || veriprox.core.hop_header(name) || header_token(fields, "connection", name)
             || veriprox.core.eq_ascii_icase(name, saved_host) || contains_name(up.request_headers, name)
@@ -226,6 +237,7 @@ priv fn origin_head(
         { continue }
         push_header(mut tx, h.name, h.value)
     }
+    if up.bearer_file.is_some() { push_header(mut tx, "Authorization", "Bearer ${credential.expose()}") }
     if !saved_host.is_empty() { push_header(mut tx, saved_host, req.host) }
     for h in up.request_headers { push_header(mut tx, h.name, h.value) }
     push_header(mut tx, "X-Forwarded-For", req.peer_ip)
@@ -396,7 +408,8 @@ pub fn StickyUpstreamConn.forward(
 {
     let websocket = protocol == "http1" && websocket_request(req)
     let https = req.sni.is_some() || req.tls_hello.is_some() || protocol != "http1"
-    let head_buf = origin_head(up, req, permit, websocket, https)
+    let credential = read_bearer(up)?
+    let head_buf = origin_head(up, req, permit, websocket, https, credential)
     let origin = pool.checkout(endpoint, permit.route_id().to_owned(), snap.generation, up)?
     errdefer origin.close()
     // No implicit retry once a request may have reached the origin.

@@ -91,3 +91,20 @@ test "chunk decoder handles fragments and preserves the next message" {
     let t = canonicalize_target("/media/Some%20Film%3F/?id=one%20two")?
     assert wire_target(t.path, t.raw_query) == "/media/Some%20Film%3F/?id=one%20two"
 }
+
+test "window rotation expires cluster penalties without releasing outstanding permits" {
+    let cfg = SwarmConfig { enabled: true, max_in_flight: 1, trap_paths: ["/blocked"], window_secs: 1 }
+    let sh = SwarmShield.new(test_sip_key(), 13)?
+    let (ok, first) = sh.check_and_acquire("x", cfg, "a", "GET", "/", [], 500)
+    assert ok == .Allow && first
+    let (trap, _) = sh.check_and_acquire("x", cfg, "b", "GET", "/blocked", [], 501)
+    assert trap == .Abort
+    let (busy, _) = sh.check_and_acquire("x", cfg, "b", "GET", "/", [], 1510)
+    assert busy is .Throttle { .. }
+    assert sh.snapshot().poisoned_clusters == 0 && sh.snapshot().in_flight_total == 1
+    sh.release_and_charge("x", "a", first, 200, 0)
+    let (admitted, second) = sh.check_and_acquire("x", cfg, "b", "GET", "/", [], 1520)
+    assert admitted == .Allow && second
+    sh.release_and_charge("x", "b", second, 200, 0)
+    assert sh.snapshot().in_flight_total == 0
+}

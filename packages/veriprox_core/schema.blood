@@ -252,6 +252,12 @@ pub fn config_json_schema() -> str {
             "type": "string"
           }
         },
+        "redact_paths": {
+          "type": "boolean"
+        },
+        "omit_request_headers": {
+          "type": "boolean"
+        },
         "extra_redacted_headers": {
           "type": "array",
           "items": {
@@ -321,6 +327,25 @@ pub fn config_json_schema() -> str {
           "items": {
             "type": "string"
           }
+        },
+        "ingress_hostnames": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "credentials_file": {
+          "type": "string"
+        },
+        "metrics": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "ha_connections": {
           "type": "integer",
@@ -828,6 +853,16 @@ pub fn config_json_schema() -> str {
           "items": {
             "$ref": "#/$defs/HeaderPair"
           }
+        },
+        "bearer_file": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "endpoints": {
           "type": "array",

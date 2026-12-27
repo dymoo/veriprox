@@ -1935,3 +1935,7 @@ pub fn Server.backpressured(s: Server, conn_id: u64, id: quic.StreamId) -> bool 
     }
     s.qsrv.queued(conn_id, id) > 262144
 }
+
+pub fn Server.take_profile(mut s: Server, id: u64) -> std.bytes.Bytes needs { quic.Native } {
+    s.qsrv.take_profile(id)
+}

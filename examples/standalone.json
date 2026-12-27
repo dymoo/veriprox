@@ -52,6 +52,7 @@
       "tunnel_secret_env": "CLOUDFLARE_TUNNEL_SECRET",
       "transport": "quic",
       "ha_connections": 4,
+      "ingress_hostnames": ["hooks.example.com", "portal.example.com"],
       "private_hostnames": ["mcp.internal.example.com"]
     }
   ],

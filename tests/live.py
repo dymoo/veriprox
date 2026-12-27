@@ -400,6 +400,31 @@ class Live(unittest.TestCase):
                 self.assertEqual(held.result(timeout=3)[:2], (200, b"app"))
                 self.assertEqual(proc.wait(timeout=4), 0)
 
+    def test_connector_and_waf_signals(self):
+        class Connector(Origin):
+            def do_GET(self):
+                self.respond(b"cloudflared_tunnel_ha_connections 2\n")
+
+        with origin("app") as app, origin("connector", handler=Connector) as connector:
+            cfg = configuration(app.server_port)
+            cfg["tunnels"] = [dict(name="fixture", tunnel_id="00000000-0000-0000-0000-000000000001",
+                                   ha_connections=4, metrics=address(connector.server_port))]
+            cfg["routes"][0]["waf"] = {"mode": "block", "schema": {"query_param_types": {"count": "int"}}}
+            cfg["trust"] = {"redact_paths": True, "omit_request_headers": True}
+            with running(cfg) as (_, log):
+                self.assertEqual(request(cfg, path="/hidden-media-path?count=text")[0], 403)
+                self.assertEqual(len(app.calls), 0)
+                status, traces = admin(cfg, "/waf/traces")
+                self.assertEqual(status, 200)
+                self.assertEqual(traces[0]["path"], "[REDACTED]")
+                self.assertEqual(traces[0]["redacted_query"], "")
+                def metrics():
+                    return request(cfg, "metrics", path="/metrics")[1]
+                eventually(lambda: b'veriprox_tunnel_ha_connections{tunnel="fixture"} 2' in metrics())
+                self.assertIn(b'rule="invalid_query_type"', metrics())
+                log.seek(0)
+                self.assertNotIn(b"hidden-media-path", log.read())
+
     def test_health_affinity_and_passive_ejection(self):
         with origin("one") as a, origin("two") as b:
             cfg = configuration(a.server_port)
@@ -428,7 +453,7 @@ class Live(unittest.TestCase):
             cfg = configuration(a.server_port, https=True)
             cfg["listeners"]["https"]["enable_http3"] = version == "3"
             port = port_of(cfg, "https")
-            with running(cfg):
+            with running(cfg) as (_, log):
                 def get(path, send=None, host=HOST):
                     command = [curl, "--silent", "--show-error", "--max-time", "8",
                                "--insecure", "--noproxy", "*", flag, "--resolve", f"{HOST}:{port}:127.0.0.1",
@@ -462,6 +487,11 @@ class Live(unittest.TestCase):
                 self.assertTrue(received == MEDIA)
                 metrics = request(cfg, "metrics", path="/metrics")[1]
                 self.assertIn(f'protocol="http{version}"'.encode(), metrics)
+                log.seek(0)
+                events = [json.loads(line) for line in log if b'"route_id"' in line]
+                fp = "q" if version == "3" else "t"
+                self.assertTrue(any(e["ja4"].startswith(fp + "13") and e["ja4h"].startswith("ge" + version + "0")
+                                    for e in events))
 
     def test_h2(self):
         self.protocol("2")

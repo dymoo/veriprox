@@ -329,7 +329,7 @@ priv fn respond_live(
     let idx = snapshot.route(req)
     verify_incoming(traffic, m, snapshot, mut req, idx)
     let obs = route_observability(snapshot, idx)
-    let out = traffic.evaluate(snapshot, req, idx)
+    let out = traffic.evaluate(m, snapshot, req, idx)
     let .Some((ticket, outcome)) = move out else {
         state.keep = false
         to.respond(mut state, 503, [], b"policy unavailable\n")

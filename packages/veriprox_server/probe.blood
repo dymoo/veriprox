@@ -5,9 +5,23 @@ priv fn probe_loop(rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>, traffic: T
 {
     let s = Snapshot.read(rt)
     let next: Map<str, u64> = Map.new()
+    let check_tunnels: u64 = 0
     while !traffic.draining.load(.Acquire) {
-        if s.refresh(traffic, rt) { next.clear() }
+        if traffic.epoch.load(.Acquire) != s.generation {
+            remove_gauges(s.router.config, m)
+            let _ = s.refresh(traffic, rt)
+            next.clear()
+            check_tunnels = 0
+        }
         let now = std.sys.Clock.now() / 1000000
+        if now >= check_tunnels {
+            check_tunnels = now + 15000
+            for tunnel in s.router.config.tunnels {
+                let .Some(addr) = tunnel.metrics else { continue }
+                let count = veriprox.tunnel.connection_count(veriprox.io.local_metrics(addr) ?? "")
+                let _ = try m.tunnel_ha_connections.set([tunnel.name.clone()], count)
+            }
+        }
         for route in s.router.config.routes {
             let .Some(up) = route.upstream else { continue }
             let hc = up.health_policy()
@@ -41,4 +55,18 @@ priv fn probe_loop(rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>, traffic: T
         }
         std.sys.Clock.sleep(std.time.millis(200))
     }
+}
+
+priv fn remove_gauges(cfg: veriprox.core.ProxyConfig, m: ProxyMetrics) {
+    for r in cfg.routes {
+        let _ = try m.swarm_in_flight_requests.remove([r.id.clone()])
+        let _ = try m.swarm_pressure_percent.remove([r.id.clone()])
+        let _ = try m.upstream_mtls_probe_success.remove([r.id.clone()])
+        let _ = try m.upstream_mtls_cert_not_after_seconds.remove([r.id.clone(), "client"])
+        let _ = try m.upstream_mtls_cert_not_after_seconds.remove([r.id.clone(), "server"])
+        if r.upstream is .Some(up) {
+            for ep in up.endpoints { let _ = try m.upstream_healthy.remove([r.id.clone(), ep.clone()]) }
+        }
+    }
+    for t in cfg.tunnels { let _ = try m.tunnel_ha_connections.remove([t.name.clone()]) }
 }

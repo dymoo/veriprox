@@ -10,7 +10,7 @@ pub fn get_json(url: str, ca: str, bearer: std.Redacted<str>, capacity: u64)
     data.resize(capacity, 0)
     let used: u32 = 0
     let token: view str = bearer.expose()
-    let status = Native.request(url, ca, token, [], mut data.slice_mut(0, capacity), mut used, 3000)
+    let status = Native.request(url, ca, token, [], mut data.slice_mut(0, capacity), mut used, 3000, 0)
     if status != 200 || used.to_u64() > capacity { fail .Read }
     data.truncate(used.to_u64())
     data.to_str() catch { _ => fail .Read }
@@ -21,7 +21,7 @@ pub fn post_json(url: str, json: str) -> bool needs { Native } {
     let buf = std.bytes.Bytes.new()
     buf.resize(4096, 0)
     let used: u32 = 0
-    let status = Native.request(url, "", [], json, mut buf.slice_mut(0, 4096), mut used, 1500)
+    let status = Native.request(url, "", [], json, mut buf.slice_mut(0, 4096), mut used, 1500, 0)
     status >= 200 && status < 300
 }
 
@@ -37,4 +37,22 @@ pub layer ClusterHttp.Live: ClusterHttp needs { Native } {
     fn list(url: str, ca: str, bearer: std.Redacted<str>) -> str fails { Error } {
         get_json(url, ca, bearer, 8388608)?
     }
+}
+
+/// Read only the local connector's fixed metrics path. The arbitrary URL
+/// and bearer-token client remains HTTPS-only.
+pub fn local_metrics(address: str) -> Option<str> needs { Native } {
+    let addr = std.sys.SocketAddr.parse(address) catch { _ => return .None }
+    let local = match addr.ip() {
+        .V4(ip) => ip.bits() >> 24 == 127
+        .V6(ip) => ip.hi == 0 && ip.lo == 1
+    }
+    if !local || addr.port() == 0 { return .None }
+    let buffer = std.bytes.Bytes.zeroed(1048576)
+    let used: u32 = 0
+    let url = "http://${addr.text()}/metrics"
+    let status = Native.request(url, "", [], [], mut buffer.slice_mut(0, 1048576), mut used, 1000, 1)
+    if status != 200 || used > 1048576 { return .None }
+    buffer.truncate(used.to_u64())
+    (try buffer.to_str()).ok()
 }

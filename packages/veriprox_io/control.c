@@ -40,7 +40,7 @@ static char *value(const unsigned char *src, size_t n, const char *prefix) {
 
 int32_t vp_request(const unsigned char *url, size_t url_len, const unsigned char *ca, size_t ca_len,
                    const unsigned char *token, size_t token_len, const unsigned char *json, size_t json_len,
-                   unsigned char *out, size_t cap, uint32_t *written, uint32_t timeout_ms) {
+                   unsigned char *out, size_t cap, uint32_t *written, uint32_t timeout_ms, int32_t local_metrics) {
     CURL *client = curl_easy_init();
     if (!client) return -1;
     int32_t result = -1;
@@ -49,14 +49,14 @@ int32_t vp_request(const unsigned char *url, size_t url_len, const unsigned char
     struct curl_slist *headers = NULL;
     struct response response = {out, 0, cap};
     if (!uri || !out || !written || (token_len && !auth) || (ca_len && !trust)) goto done;
-    if (json_len && token_len) goto done;
+    if ((json_len && token_len) || (local_metrics && (token_len || json_len || ca_len))) goto done;
     if (auth || json_len) {
         headers = curl_slist_append(NULL, auth ? auth : "Content-Type: application/json");
         if (!headers) goto done;
     }
 #define SET(opt, v) do { if (curl_easy_setopt(client, opt, v) != CURLE_OK) goto done; } while (0)
     SET(CURLOPT_URL, uri);
-    SET(CURLOPT_PROTOCOLS_STR, json_len ? "http,https" : "https");
+    SET(CURLOPT_PROTOCOLS_STR, local_metrics ? "http" : json_len ? "http,https" : "https");
     SET(CURLOPT_PROXY, "");
     SET(CURLOPT_FOLLOWLOCATION, 0L);
     SET(CURLOPT_NOSIGNAL, 1L);

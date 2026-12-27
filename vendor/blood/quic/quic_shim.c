@@ -691,6 +691,8 @@ typedef struct {
     ngtcp2_crypto_ossl_ctx *ossl_ctx;
     ngtcp2_crypto_conn_ref conn_ref;
     SSL *ssl;
+    uint8_t *profile_record;
+    size_t profile_len;
     bq_tls_ctx *tls_ctx;
     uint32_t is_server;
     uint32_t handshake_completed;
@@ -1550,11 +1552,41 @@ static bq_conn *bq_conn_alloc_base(const bq_addr *local, const bq_addr *remote, 
     return c;
 }
 
+// Veriprox extension. Retain just one bounded handshake record until
+// PeerConnected. The profiler does not observe application data.
+static void bq_profile_hello(int writing, int version, int type, const void *src,
+                             size_t len, SSL *ssl, void *arg) {
+    (void)version; (void)ssl;
+    bq_conn *c = arg;
+    if (writing || type != SSL3_RT_HANDSHAKE || len < 4 || len > 65535 ||
+        ((const uint8_t *)src)[0] != SSL3_MT_CLIENT_HELLO || c->profile_record) return;
+    uint8_t *out = malloc(len + 5);
+    if (!out) return;
+    out[0] = SSL3_RT_HANDSHAKE;
+    out[1] = 3; out[2] = 3;
+    out[3] = len >> 8; out[4] = len & 255;
+    memcpy(out + 5, src, len);
+    c->profile_record = out;
+    c->profile_len = len + 5;
+}
+
+int32_t blood_quic_take_profile(void *ptr, uint8_t *out, size_t cap) {
+    bq_conn *c = ptr;
+    if (!c || !out || !c->profile_record || cap < c->profile_len) return 0;
+    int32_t n = (int32_t)c->profile_len;
+    memcpy(out, c->profile_record, c->profile_len);
+    free(c->profile_record);
+    c->profile_record = NULL;
+    c->profile_len = 0;
+    return n;
+}
+
 void blood_quic_conn_free(void *ptr) {
     if (!ptr) return;
     bq_conn *c = (bq_conn *)ptr;
     if (c->ssl) {
         SSL_set_app_data(c->ssl, NULL);
+        free(c->profile_record);
     }
     if (c->conn) {
         ngtcp2_conn_del(c->conn);
@@ -1796,6 +1828,8 @@ void *blood_quic_conn_server_new(
     c->tls_ctx = bq_tls_retain(tctx);
     SSL_set_app_data(c->ssl, &c->conn_ref);
     SSL_set_accept_state(c->ssl);
+    SSL_set_msg_callback(c->ssl, bq_profile_hello);
+    SSL_set_msg_callback_arg(c->ssl, c);
 
     if (ngtcp2_crypto_ossl_configure_server_session(c->ssl) != 0) {
         bq_set_ossl_err(err_buf, err_cap, err_len, "ngtcp2_crypto_ossl_configure_server_session failed");

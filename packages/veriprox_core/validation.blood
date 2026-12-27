@@ -189,6 +189,11 @@ priv fn validate_route_fields(r: RouteConfig, p: str, mut out: Vec<ValidationIss
         }
     }
     if r.upstream is .Some(up) {
+        if up.bearer_file is .Some(path) {
+            if !path.starts_with("/") || !valid_header_value(path) || r.gate.r#type != "access_gated" || up.tls_identity().is_none() {
+                issue(mut out, "$p.upstream.bearer_file", "unsafe_bearer", "Require a verified Access gate, private key file path and pinned mTLS")
+            }
+        }
         validate_upstream(up, "$p.upstream", mut out)
     }
 }

@@ -195,6 +195,7 @@ pub fn evaluate_request_pipeline(
     mut swarm: SwarmShield,
     req: IncomingRequest,
 ) -> Result<ForwardPermit, PipelineRejection> {
+    waf_state.last_signals.clear()
     let profile = profile_client(req.method, req.version_minor, req.headers, req.tls_hello)
 
     // Stage 1: Anti-evasion single-pass canonicalizer
@@ -319,8 +320,9 @@ pub fn evaluate_request_pipeline(
             route_id: route.id.clone(),
             peer_ip: req.peer_ip.clone(),
             method: req.method.clone(),
-            path: canon.path.clone(),
-            redacted_query: redact_query_string(canon.raw_query, router.config.trust.extra_redacted_query_params),
+            path: if router.config.trust.redact_paths { "[REDACTED]" } else { canon.path.clone() },
+            redacted_query: if router.config.trust.redact_paths { "" }
+                else { redact_query_string(canon.raw_query, router.config.trust.extra_redacted_query_params) },
             action: waf_res.action.as_str(),
             score: waf_res.score,
             signals: waf_res.signals.clone(),
