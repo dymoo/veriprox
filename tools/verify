@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Local and CI gate. No deployed cluster or tunnel account is used.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PATH="$HOME/.blood/bin:$PATH"
+python3 tools/contracts.py --check
+blood pkg fetch
+blood --frozen check
+blood --frozen lint
+blood --frozen test
+mkdir -p target
+blood --frozen build veriprox.server.main -o ./target/veriprox
+blood --frozen build veriprox.bench.main -o ./target/veriprox-bench
+export VERIPROX="$PWD/target/veriprox"
+python3 tests/contracts.py
+python3 tests/live.py

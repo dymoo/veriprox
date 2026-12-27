@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Build a self-contained set of static libraries for the Linux release.
+# The source pins match the development shell in tools/native.nix.
+set -euo pipefail
+build=${VERIPROX_BUILD_DIR:-"$PWD/target/native"}
+mkdir -p "$build"
+cd "$build"
+prefix="$PWD/prefix"
+jobs=${JOBS:-4}
+export LC_ALL=C
+fetch() {
+    local url=$1 archive=${1##*/} hash=$2
+    if [[ ! -f "$archive" ]]; then
+        curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' "$url" -o "$archive.part"
+        mv "$archive.part" "$archive"
+    fi
+    printf '%s  %s\n' "$hash" "$archive" | sha256sum --check
+    tar -xf "$archive"
+}
+fetch https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz \
+    809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+fetch https://github.com/ngtcp2/ngtcp2/releases/download/v1.26.0/ngtcp2-1.26.0.tar.bz2 \
+    f7dd409e2cd0f1af4bc790be5e37f606c0e86b5f69929d12e215220ae14f20d9
+fetch https://curl.se/download/curl-8.24.0.tar.xz \
+    fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174
+mkdir -p "$prefix/licenses"
+cp openssl-3.5.10/LICENSE.txt "$prefix/licenses/openssl.txt"
+cp ngtcp2-1.26.0/COPYING "$prefix/licenses/ngtcp2.txt"
+cp curl-8.24.0/COPYING "$prefix/licenses/curl.txt"
+(
+    cd openssl-3.5.10
+    ./Configure linux-x86_64 no-shared no-tests no-docs --prefix="$prefix" --libdir=lib --openssldir=/etc/ssl
+    # Do not compile temporary build paths into the TLS module search path.
+    make -j"$jobs" ENGINESDIR=/usr/lib/x86_64-linux-gnu/engines-3 MODULESDIR=/usr/lib/x86_64-linux-gnu/ossl-modules build_libs
+    make ENGINESDIR=/usr/lib/x86_64-linux-gnu/engines-3 MODULESDIR=/usr/lib/x86_64-linux-gnu/ossl-modules install_dev
+)
+export PKG_CONFIG_PATH="$prefix/lib/pkgconfig"
+export CFLAGS="-O2 -fPIC"
+(
+    cd ngtcp2-1.26.0
+    ./configure --prefix="$prefix" --enable-lib-only --enable-static --disable-shared \
+        --with-openssl --without-libev --without-jemalloc
+    make -j"$jobs"
+    make install
+)
+(
+    cd curl-8.24.0
+    ./configure --prefix="$prefix" --enable-static --disable-shared --disable-docs --disable-manual \
+        --with-openssl="$prefix" --with-ca-bundle=/etc/ssl/certs/ca-certificates.crt \
+        --without-libpsl --without-zlib --without-brotli --without-zstd --without-libidn2 \
+        --without-nghttp2 --without-ngtcp2 --without-libssh2 --without-libssh \
+        --disable-ldap --disable-ldaps --disable-dict --disable-file --disable-ftp --disable-gopher \
+        --disable-imap --disable-mqtt --disable-pop3 --disable-rtsp --disable-smtp \
+        --disable-telnet --disable-tftp
+    make -C lib -j"$jobs"
+    make -C lib install
+    make -C include install
+)
+for lib in ssl crypto curl ngtcp2 ngtcp2_crypto_ossl; do
+    test -s "$prefix/lib/lib$lib.a"
+done

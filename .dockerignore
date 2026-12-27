@@ -1,0 +1,7 @@
+**
+!target/
+!target/release/
+!target/release/veriprox-linux-x86_64/
+!target/release/veriprox-linux-x86_64/veriprox
+!target/release/veriprox-linux-x86_64/licenses/
+!target/release/veriprox-linux-x86_64/licenses/*

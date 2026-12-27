@@ -1,0 +1,50 @@
+name: Release image
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  linux-amd64:
+    if: github.repository == 'dymoo/veriprox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - name: Verify published assets and commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]
+          gh release download "$RELEASE_TAG" --dir target/release --pattern 'veriprox-linux-x86_64.*' --pattern SHA256SUMS
+          cd target/release
+          sha256sum -c SHA256SUMS
+          tar -xzf veriprox-linux-x86_64.tar.gz
+          cmp veriprox-linux-x86_64.bin veriprox-linux-x86_64/veriprox
+          test "$(cat veriprox-linux-x86_64/REVISION)" = "$(git rev-parse HEAD)"
+      - name: Smoke test and push the versioned nonroot container
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/dymoo/veriprox:${RELEASE_TAG#v}"
+          docker build --platform linux/amd64 -t "$image" .
+          docker run --rm --network none --read-only --cap-drop ALL -v "$PWD/examples:/config:ro" \
+            "$image" --config /config/standalone.json --validate
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image"

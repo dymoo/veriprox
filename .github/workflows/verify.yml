@@ -1,0 +1,38 @@
+name: Verify
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Install checksum-pinned Blood and connector CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.blood/bin"
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSLO https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
+          curl --retry 3 -fsSLO https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-linux-amd64
+          sha256sum -c <<'CHECKSUMS'
+          0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  blood-0.0.25-linux-x86_64.tar.gz
+          56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf  cloudflared-linux-amd64
+          CHECKSUMS
+          tar -xzf blood-0.0.25-linux-x86_64.tar.gz -C "$HOME/.blood/bin"
+          install -m 0755 cloudflared-linux-amd64 "$HOME/.blood/bin/cloudflared"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install 'PyYAML==6.0.2' 'jsonschema==4.23.0' 'cryptography==46.0.5'
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Check, lint, test, build and replay all live contracts
+        run: tools/native tools/verify

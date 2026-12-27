@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Supply target headers before any distribution headers. Resolve the complete
+# static archive group after the generated Blood and C objects.
+set -euo pipefail
+prefix=${VERIPROX_NATIVE_PREFIX:?run tools/build-libs first}
+cc=${VERIPROX_CLANG:-clang}
+for arg in "$@"; do
+    case "$arg" in
+        -c|-E|-S|-M|-MM|-fsyntax-only|--version|-dumpmachine)
+            exec "$cc" -ffile-prefix-map="$PWD=." -ffile-prefix-map="$prefix=/usr/local" -I"$prefix/include" "$@" ;;
+    esac
+done
+exec "$cc" -I"$prefix/include" -L"$prefix/lib" "$@" \
+    -Wl,--dynamic-linker=/lib64/ld-linux-x86-64.so.2 -Wl,--start-group -lngtcp2_crypto_ossl -lngtcp2 -lcurl -lssl -lcrypto -Wl,--end-group -ldl -lpthread -lm
