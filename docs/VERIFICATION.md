@@ -16,6 +16,10 @@ To check a packaged binary independently, set `VERIPROX` to its path and run `to
 
 These tests depend on the Blood compiler, runtime and libraries. They give no unbounded mathematical proof or verification of the network stack. The previous Lean files remain in git history at `df35ed1`.
 
+### Isolated Kubernetes API
+
+The CI workflow downloads a checksum-pinned Kubernetes SIGs envtest archive. For a local run, set `KUBEBUILDER_ASSETS` to the directory containing `kube-apiserver`, `etcd` and `kubectl` and run `VERIPROX=./target/veriprox python3 tests/kubernetes.py`. The test creates temporary certificates, binds its processes only to loopback and supplies its own explicit API endpoint and client credentials. It installs the rendered standard resources including the CRDs in this disposable API, exercises real ServiceAccount RBAC, verifies named port resolution, removes the test binding and checks recovery after restoring it. No scheduler, nodes, external ingress or live cluster is involved.
+
 ### Concurrent reload rehearsal
 
 Run `VERIPROX=./target/veriprox python3 tests/soak.py` for the longer local check. Eight clients keep their original TCP or TLS connection open while a ninth client submits 25 valid updates and 25 invalid ones. Each of the two local origins must receive 4,000 requests. The test also checks that the generation reaches 26 and both reload counters agree with the submitted changes. The smaller CI invocation uses the same assertions.

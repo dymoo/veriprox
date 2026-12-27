@@ -34,5 +34,15 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install 'PyYAML==6.0.2' 'jsonschema==4.23.0' 'cryptography==46.0.5'
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Install the isolated API test binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          asset=envtest-v1.38.0-linux-amd64.tar.gz
+          curl --retry 3 -fsSLO "https://github.com/kubernetes-sigs/controller-tools/releases/download/envtest-v1.38.0/$asset"
+          echo "57426dac293d676c3c9f27855f7363f3bb6dbde1ba609faba65219d7154756e8  $asset" | sha256sum -c -
+          tar -xzf "$asset"
+          echo "KUBEBUILDER_ASSETS=$RUNNER_TEMP/controller-tools/envtest" >> "$GITHUB_ENV"
       - name: Check, lint, test, build and replay all live contracts
         run: tools/native tools/verify

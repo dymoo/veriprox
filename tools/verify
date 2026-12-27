@@ -15,3 +15,6 @@ export VERIPROX="$PWD/target/veriprox"
 python3 tests/contracts.py
 python3 tests/live.py
 python3 tests/soak.py --requests 40 --changes 5
+if [[ -n ${KUBEBUILDER_ASSETS:-} ]]; then
+    python3 tests/kubernetes.py
+fi
