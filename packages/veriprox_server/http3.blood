@@ -1,0 +1,173 @@
+namespace veriprox.server
+
+priv fn h3_input(
+    mut server: vp_h3.Server, mut streams: Streams, move event: vp_h3.ServerEvent,
+    jobs: std.sync.Channel<StreamJob>, mut peers: Map<u64, u64>, traffic: Traffic, m: ProxyMetrics,
+) needs { quic.Native, std.sys.Net, std.sys.Clock } {
+    match move event {
+        .PeerConnected { conn_id, .. } => {
+            if traffic.draining.load(.Acquire) {
+                let _ = try server.close_conn(conn_id, 0x100, "draining")
+                return
+            }
+            if traffic.open.fetch_add(1, .AcqRel) >= streams.limits.max_connections {
+                let _ = traffic.open.fetch_sub(1, .AcqRel)
+                let _ = try server.close_conn(conn_id, 0x107, "connection capacity")
+                return
+            }
+            peers.insert(conn_id, 0)
+            m.active_connections.inc()
+        }
+        // FIN may arrive with Headers or Data. A separate Finished event
+        // is emitted only for an otherwise unreported FIN.
+        .Headers { conn_id, stream_id, headers, fin } => {
+            let key = StreamKey { connection: conn_id, stream: stream_id.raw() }
+            let count = peers.get_cloned(conn_id) ?? return
+            if count >= streams.limits.max_keepalive_requests || traffic.draining.load(.Acquire) {
+                server.cancel_stream(conn_id, stream_id, 0x10b)
+                return
+            }
+            let .Some(ip) = server.peer_ip(conn_id) else { server.cancel_stream(conn_id, stream_id, 0x10b); return }
+            let sni = server.server_name(conn_id) ?? ""
+            let fields: Vec<veriprox.core.HeaderPair> = []
+            for h in headers { fields.push(veriprox.core.HeaderPair { name: h.name.clone(), value: h.value.clone() }) }
+            if !Streams.start(mut streams, key, fields, ip, sni, .None, 3) {
+                server.cancel_stream(conn_id, stream_id, 0x10e)
+            } else {
+                peers.insert(conn_id, count + 1)
+                if fin && !Streams.dispatch(mut streams, key, jobs, "http3") { server.cancel_stream(conn_id, stream_id, 0x10b) }
+            }
+        }
+        .Data { conn_id, stream_id, data, fin } => {
+            let key = StreamKey { connection: conn_id, stream: stream_id.raw() }
+            let accepted = Streams.add(mut streams, key, data.view_of())
+            server.recycle_buf(conn_id, move data)
+            if !accepted { server.cancel_stream(conn_id, stream_id, 0x107) }
+            else if fin && !Streams.dispatch(mut streams, key, jobs, "http3") { server.cancel_stream(conn_id, stream_id, 0x10b) }
+        }
+        .Finished { conn_id, stream_id } => {
+            let key = StreamKey { connection: conn_id, stream: stream_id.raw() }
+            if !Streams.dispatch(mut streams, key, jobs, "http3") { server.cancel_stream(conn_id, stream_id, 0x10b) }
+        }
+        .StreamReset { conn_id, stream_id, .. } => Streams.discard(mut streams, StreamKey { connection: conn_id, stream: stream_id.raw() })
+        .PeerClosed { conn_id, .. } => {
+            if peers.remove(conn_id).is_some() {
+                let _ = traffic.open.fetch_sub(1, .AcqRel)
+                m.active_connections.dec()
+            }
+            let closed: Vec<StreamKey> = []
+            for key in streams.reading.keys_view() {
+                if key.connection == conn_id { closed.push(key) }
+            }
+            for i in 0..streams.pending.len_linear() {
+                let key = streams.pending[i].key
+                if key.connection == conn_id { closed.push(key) }
+            }
+            for key in closed { Streams.discard(mut streams, key) }
+        }
+        _ => ()
+    }
+}
+
+priv fn h3_reply(mut server: vp_h3.Server, id: quic.StreamId, frame: Frame) -> bool
+    needs { quic.Native } fails { vp_h3.Error }
+{
+    let conn = frame.key.connection
+    match frame.reply {
+        .Head { status, fields } => {
+            let out: Vec<vp_h3.Header> = [vp_h3.Header.new(":status", "$status")]
+            for h in fields {
+                out.push(vp_h3.Header {
+                    name: veriprox.core.to_ascii_lower(h.name), value: h.value.clone(),
+                    sensitive: veriprox.core.is_sensitive_header(h.name, []),
+                })
+            }
+            server.send_headers(conn, id, out, false)?
+            false
+        }
+        .Data(chunk) => { server.send_data(conn, id, chunk, false)?; false }
+        .End => { server.send_data(conn, id, [], true)?; true }
+        .Reset => { server.cancel_stream(conn, id, 0x10c); true }
+    }
+}
+
+priv fn h3_output(mut server: vp_h3.Server, mut streams: Streams) needs { quic.Native, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for key in Streams.expired(streams, now) {
+        Streams.discard(mut streams, key)
+        let id = quic.StreamId.from_raw(key.stream) catch { _ => continue }
+        server.cancel_stream(key.connection, id, 0x10c)
+    }
+    let i: u64 = 0
+    while i < streams.pending.len_linear() {
+        let key = streams.pending[i].key
+        let id = quic.StreamId.from_raw(key.stream) catch { _ => { Streams.discard(mut streams, key); continue } }
+        let done = false
+        for _ in 0..8 {
+            if server.backpressured(key.connection, id) { break }
+            let .Ok(frame) = streams.pending[i].replies.try_recv() else { break }
+            streams.pending[i].last_ns = now
+            done = h3_reply(mut server, id, frame) catch { _ => {
+                server.cancel_stream(key.connection, id, 0x102)
+                true
+            } }
+            if done { break }
+        }
+        if (now - streams.pending[i].last_ns) / 1000000 >= streams.limits.idle_timeout_ms {
+            server.cancel_stream(key.connection, id, 0x10c)
+            done = true
+        }
+        if done { Streams.discard(mut streams, key) } else { i += 1 }
+    }
+}
+
+priv fn serve_quic(
+    cfg: veriprox.core.ProxyConfig, identity: Option<ServerIdentity>,
+    jobs: std.sync.Channel<StreamJob>, traffic: Traffic, m: ProxyMetrics, bound: std.sync.Channel<bool>,
+) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    defer bound.close()
+    let .Some(tls) = cfg.listeners.https else { return }
+    let .Some(material) = identity else { return }
+    let addr = std.sys.SocketAddr.parse(tls.quic_listen ?? tls.listen) catch { _ => return }
+    let limits = cfg.limits
+    let options = quic.ServerConfig {
+        cert_pem: material.cert.clone(), key_pem: material.key.clone(),
+        max_connections: limits.max_connections,
+        transport: quic.TransportConfig {
+            max_idle_timeout_ms: limits.idle_timeout_ms, handshake_timeout_ms: limits.header_timeout_ms,
+            initial_max_streams_bidi: std.num.min(64, limits.max_connections),
+        },
+    }
+    let http_config = vp_h3.Config {
+        max_header_fields: limits.max_header_count + 4, max_body_size: limits.max_body_bytes,
+        settings: vp_h3.Settings { max_field_section_size: limits.max_header_bytes },
+    }
+    let server = vp_h3.Server.bind(addr, options, http_config) catch { _ => return }
+    defer server.close()
+    let _ = bound.send(true)
+    let streams = Streams.new(limits)
+    defer Streams.close(move streams)
+    let peers: Map<u64, u64> = Map.new()
+    let stopping: Option<u64> = .None
+    loop {
+        if traffic.draining.load(.Acquire) {
+            if stopping.is_none() {
+                stopping = .Some(std.sys.Clock.now())
+                for conn in peers.keys_view() { let _ = try server.send_goaway(conn, .None) }
+            }
+            let elapsed = (std.sys.Clock.now() - (stopping ?? 0)) / 1000000
+            if (!Streams.busy(streams) && elapsed >= 100) || elapsed >= cfg.observability.graceful_shutdown_secs * 1000 { break }
+        }
+        let wait_ms: u64 = if streams.pending.is_empty_linear() { 50 } else { 1 }
+        server.drive_once(wait_ms) catch { _ => { traffic.draining.store(true, .Release); break } }
+        while server.next_event() is .Some(event) {
+            h3_input(mut server, mut streams, move event, jobs, mut peers, traffic, m)
+        }
+        h3_output(mut server, mut streams)
+        server.flush_all() catch { _ => { traffic.draining.store(true, .Release); break } }
+    }
+    for _ in 0..peers.len() {
+        let _ = traffic.open.fetch_sub(1, .AcqRel)
+        m.active_connections.dec()
+    }
+}

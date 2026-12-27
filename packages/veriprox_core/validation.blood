@@ -97,6 +97,9 @@ priv fn validate_runtime_settings(cfg: ProxyConfig, mut out: Vec<ValidationIssue
     if ls.https is .Some(tls) {
         validate_listener(.Some(tls.listen.clone()), "$.listeners.https.listen", mut out)
         validate_listener(tls.quic_listen, "$.listeners.https.quic_listen", mut out)
+        if tls.advertised_http3_port == .Some(0) || (tls.quic_listen.is_some() && !tls.enable_http3) {
+            issue(mut out, "$.listeners.https", "invalid_quic", "Enable HTTP/3 for a QUIC listener and advertise a nonzero port")
+        }
         let has_pair = tls.cert_pem_path.is_some() && tls.key_pem_path.is_some()
         if !has_pair && (tls.cert_pem_path.is_some() || tls.key_pem_path.is_some() || !tls.self_signed_dev
             || !is_loopback_socket(tls.listen) || !is_loopback_socket(tls.quic_listen ?? tls.listen))

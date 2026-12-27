@@ -327,6 +327,54 @@ class Live(unittest.TestCase):
                 a.probe_status = 200
                 eventually(lambda: any(request(cfg)[1] == b"one" for _ in range(2)))
 
+    def protocol(self, version):
+        curl = os.environ.get("VERIPROX_CURL", "curl")
+        flag = "--http2" if version == "2" else "--http3-only"
+        with origin("app") as a:
+            cfg = configuration(a.server_port, https=True)
+            cfg["listeners"]["https"]["enable_http3"] = version == "3"
+            port = port_of(cfg, "https")
+            with running(cfg):
+                def get(path, send=None, host=HOST):
+                    command = [curl, "--silent", "--show-error", "--max-time", "8",
+                               "--insecure", "--noproxy", "*", flag, "--resolve", f"{HOST}:{port}:127.0.0.1",
+                               "-H", f"Host: {host}", "--write-out", "\n%{http_version}:%{response_code}"]
+                    if send is not None:
+                        command += ["--data-binary", "@-"]
+                    result = subprocess.run(command + [f"https://{HOST}:{port}{path}"], input=send, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr.decode())
+                    payload, details = result.stdout.rsplit(b"\n", 1)
+                    negotiated, status = details.decode().split(":")
+                    self.assertEqual(negotiated, version)
+                    return int(status), payload
+                status, _, hdrs = request(cfg, "https", host="localhost")
+                self.assertEqual(status, 200)
+                if version == "3":
+                    self.assertIn(f'h3=":{port}"', hdrs["Alt-Svc"])
+                else:
+                    self.assertNotIn("Alt-Svc", hdrs)
+                self.assertEqual(get("/"), (200, b"app"))
+                base = f"https://{HOST}:{port}"
+                reuse = subprocess.run([curl, "-ksS", flag, "--max-time", "5", "--noproxy", "*",
+                                        "--resolve", f"{HOST}:{port}:127.0.0.1",
+                                        "-w", ":%{http_version}:%{num_connects};", base + "/one", base + "/two"],
+                                       capture_output=True, check=True)
+                self.assertEqual(reuse.stdout.decode(), f"app:{version}:1;app:{version}:0;")
+                self.assertEqual(get("/", host="localhost")[0], 421)
+                self.assertEqual(get("/echo", b"v" * 131072), (200, b"v" * 131072))
+                status, received = get("/media/")
+                self.assertEqual(status, 206)
+                self.assertEqual(len(received), len(MEDIA))
+                self.assertTrue(received == MEDIA)
+                metrics = request(cfg, "metrics", path="/metrics")[1]
+                self.assertIn(f'protocol="http{version}"'.encode(), metrics)
+
+    def test_h2(self):
+        self.protocol("2")
+
+    def test_h3(self):
+        self.protocol("3")
+
     def test_pinned_origin(self):
         with tempfile.TemporaryDirectory() as d:
             def pem(name):

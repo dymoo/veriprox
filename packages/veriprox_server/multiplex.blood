@@ -1,0 +1,171 @@
+namespace veriprox.server
+
+/// A short per-stream reply channel applies backpressure only to that
+/// origin. Disconnecting the client closes the receiver and wakes the writer.
+pub linear struct StreamJob {
+    priv req: veriprox.core.IncomingRequest
+    priv key: StreamKey
+    priv sink: std.sync.Sink<Frame>
+    priv protocol: str
+}
+
+pub fn StreamJob.cancel(move job: StreamJob) {
+    let StreamJob { sink, .. } = job
+    sink.close()
+    sink.release()
+}
+
+pub struct Pending {
+    priv key: StreamKey
+    priv replies: std.sync.Channel<Frame>
+    priv last_ns: u64
+}
+
+pub fn Pending.close(move p: Pending) {
+    let Pending { replies, .. } = p
+    replies.close()
+    replies.release()
+}
+
+pub struct IncomingStream {
+    priv req: veriprox.core.IncomingRequest
+    priv body: std.bytes.Bytes
+    priv started_ns: u64
+}
+
+pub struct Streams {
+    priv reading: Map<StreamKey, IncomingStream> = Map.new()
+    priv pending: Vec<Pending>
+    priv buffered: u64 = 0
+    priv limits: veriprox.core.LimitsConfig
+}
+
+pub fn Streams.new(limits: veriprox.core.LimitsConfig) -> Streams {
+    Streams { pending: Vec.new_linear(), limits }
+}
+
+pub fn Streams.close(move streams: Streams) {
+    let Streams { pending, .. } = streams
+    pending.drain_with { move p => p.close() }
+}
+
+pub fn Streams.busy(s: Streams) -> bool { !s.pending.is_empty_linear() || !s.reading.is_empty() }
+
+pub fn Streams.start(
+    mut s: Streams, key: StreamKey, fields: [veriprox.core.HeaderPair], peer: str,
+    sni: str, hello: Option<veriprox.core.TlsClientHello>, version: u8,
+) -> bool needs { std.sys.Clock } {
+    if s.reading.contains(key) || s.reading.len() + s.pending.len_linear() >= std.num.min(s.limits.max_connections, 1024) {
+        return false
+    }
+    let method: str = ""
+    let path: str = ""
+    let authority: str = ""
+    let headers: Vec<veriprox.core.HeaderPair> = []
+    let bytes: u64 = 0
+    for h in fields {
+        bytes += h.name.len() + h.value.len() + 4
+        if bytes > s.limits.max_header_bytes || !veriprox.core.valid_header_value(h.value) { return false }
+        match h.name {
+            ":method" => { method = h.value.clone() }
+            ":path" => { path = h.value.clone() }
+            ":authority" | "host" => {
+                if !authority.is_empty() && !veriprox.core.eq_ascii_icase(authority, h.value) { return false }
+                authority = h.value.clone()
+            }
+            ":scheme" => { if h.value != "https" { return false } }
+            _ => {
+                if !veriprox.core.valid_token(h.name) || veriprox.core.hop_header(h.name) && h.name != "te" { return false }
+                headers.push(h.clone())
+            }
+        }
+    }
+    if !veriprox.core.valid_authority(authority, false) || !veriprox.core.valid_token(method)
+        || path.is_empty() || method.len() + path.len() + 10 > s.limits.max_request_line_bytes
+        || headers.len() >= s.limits.max_header_count { return false }
+    headers.push(veriprox.core.HeaderPair { name: "host", value: authority.clone() })
+    let req = veriprox.core.IncomingRequest {
+        method, raw_target: path, version_minor: version, host: authority, headers,
+        body: [], peer_ip: peer.clone(), sni: .Some(sni.clone()), via_tunnel: false,
+        verified_access_sub: .None, tls_hello: hello.clone(), now_ms: wall_ms(),
+    }
+    s.reading.insert(key, IncomingStream { req, body: std.bytes.Bytes.new(), started_ns: std.sys.Clock.now() })
+    true
+}
+
+pub fn Streams.add(mut s: Streams, key: StreamKey, bytes: [u8]) -> bool {
+    let .Some(item) = s.reading.remove(key) else { return false }
+    if item.body.len() + bytes.len() > s.limits.max_body_bytes
+        || s.buffered + bytes.len() > std.num.max(s.limits.max_body_bytes, 16777216)
+    {
+        s.buffered -= item.body.len()
+        return false
+    }
+    item.body.push_bytes(bytes)
+    s.buffered += bytes.len()
+    s.reading.insert(key, move item)
+    true
+}
+
+pub fn Streams.dispatch(
+    mut s: Streams, key: StreamKey, jobs: std.sync.Channel<StreamJob>, protocol: str,
+) -> bool needs { std.sys.Clock } {
+    let .Some(item) = s.reading.remove(key) else { return false }
+    let IncomingStream { req, body, .. } = item
+    s.buffered -= body.len()
+    req.body = std.bytes.Bytes.into_vec(move body)
+    req.now_ms = wall_ms()
+    let replies = std.sync.Channel.new<Frame>(8)
+    let job = StreamJob { req, key, sink: replies.sink(), protocol: protocol.clone() }
+    match jobs.try_send(move job) {
+        .Ok(()) => {
+            s.pending.push_linear(Pending { key, replies, last_ns: std.sys.Clock.now() })
+            true
+        }
+        .Err(.Full { item: dropped }) | .Err(.Closed { item: dropped }) => {
+            dropped.cancel()
+            replies.release()
+            false
+        }
+    }
+}
+
+pub fn Streams.discard(mut s: Streams, key: StreamKey) {
+    if s.reading.remove(key) is .Some(item) { s.buffered -= item.body.len() }
+    let idx = s.find_pending(key) ?? return
+    let removed = s.pending.swap_remove(idx) catch { _ => return }
+    removed.close()
+}
+
+priv fn Streams.find_pending(s: Streams, key: StreamKey) -> Option<u64> {
+    for i in 0..s.pending.len_linear() {
+        if s.pending[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Streams.expired(s: Streams, now_ns: u64) -> Vec<StreamKey> {
+    let keys: Vec<StreamKey> = []
+    s.reading.for_each { key, item =>
+        if (now_ns - item.started_ns) / 1000000 >= s.limits.body_timeout_ms { keys.push(key) }
+    }
+    keys
+}
+
+priv fn stream_worker(
+    jobs: std.sync.Channel<StreamJob>, rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    traffic: Traffic, m: ProxyMetrics,
+) needs { veriprox.io.Native, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Poll, AuditSink } {
+    let snapshot = Snapshot.read(rt)
+    let pool = StickyUpstreamConn.empty()
+    defer pool.close()
+    loop {
+        let job = jobs.recv() catch { _ => return }
+        if snapshot.refresh(traffic, rt) { pool.clear() }
+        let StreamJob { key, sink, req, protocol } = job
+        let to = Destination.Framed { key, sink }
+        defer to.close()
+        let state = ReplyState { no_body: req.method == "HEAD", timeout_ms: snapshot.router.config.limits.idle_timeout_ms }
+        respond_live(move req, snapshot, traffic, m, mut pool, to, mut state, [], protocol)
+    }
+}

@@ -193,7 +193,11 @@ priv fn build_upstream_target(path: str, raw_query: str) -> str from {} {
 
 priv fn compute_alt_svc(https: Option<veriprox.core.HttpsConfig>) -> Option<str> {
     match https {
-        .Some(hc) if hc.enable_http3 => .Some("h3=\":443\"; ma=${hc.alt_svc_max_age}")
+        .Some(hc) if hc.enable_http3 => {
+            let addr = std.sys.SocketAddr.parse(hc.quic_listen ?? hc.listen) catch { _ => return .None }
+            let port = hc.advertised_http3_port ?? addr.port()
+            .Some("h3=\":$port\"; ma=${hc.alt_svc_max_age}")
+        }
         _ => .None
     }
 }

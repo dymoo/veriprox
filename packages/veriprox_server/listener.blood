@@ -75,19 +75,19 @@ priv fn accept_loop(
 
 priv fn proxy_worker(
     queue: std.sync.Channel<Accepted>, traffic: Traffic, rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
-    m: ProxyMetrics, identity: Option<ServerIdentity>,
+    m: ProxyMetrics, identity: Option<ServerIdentity>, jobs: std.sync.Channel<StreamJob>, key: std.crypto.SipKey,
 ) needs { veriprox.io.Native, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Poll, AuditSink } {
     let ctx: Option<veriprox.io.TlsContext> = if identity is .Some(material) {
         let tls = veriprox.io.TlsContext.server(material.cert, material.key) catch { _ => return }
         .Some(move tls)
     } else { .None }
     defer { if move ctx is .Some(tls) { tls.close() } }
-    run_worker(queue, traffic, rt, m, ctx)
+    run_worker(queue, traffic, rt, m, ctx, jobs, key)
 }
 
 priv fn run_worker(
     queue: std.sync.Channel<Accepted>, traffic: Traffic, rt: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
-    m: ProxyMetrics, ctx: Option<veriprox.io.TlsContext>,
+    m: ProxyMetrics, ctx: Option<veriprox.io.TlsContext>, jobs: std.sync.Channel<StreamJob>, key: std.crypto.SipKey,
 ) needs { veriprox.io.Native, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Poll, AuditSink } {
     let snapshot = Snapshot.read(rt)
     loop {
@@ -109,12 +109,16 @@ priv fn run_worker(
         let .Some(peer) = stream.peer() else { stream.close(); continue }
         let sni: Option<str> = if tls { .Some(stream.sni() ?? "") } else { Option<str>.None }
         let profile = veriprox.core.parse_tls_client_hello(hello)
-        serve_http1(move stream, peer, sni, profile, mut snapshot, rt, traffic, m)
+        if stream.h2() {
+            serve_h2(move stream, peer, sni ?? "", profile, snapshot.router.config.limits, jobs, traffic, key)
+        } else {
+            serve_http1(move stream, peer, sni, profile, mut snapshot, rt, traffic, m)
+        }
     }
 }
 
 pub fn run_server(cfg: veriprox.core.ProxyConfig, sip_key: std.crypto.SipKey)
-    needs { veriprox.io.Native, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, AuditSink }
+    needs { veriprox.io.Native, std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Random, quic.Native, std.sys.Signals, std.tasks.Tasks, AuditSink }
     fails { veriprox.core.RouterCompileError, sketch.Error, metrics.Error, veriprox.io.Error, std.sys.IoError }
 {
     veriprox.io.init()?
@@ -148,16 +152,37 @@ pub fn run_server(cfg: veriprox.core.ProxyConfig, sip_key: std.crypto.SipKey)
     defer { let _ = try signals.close() }
     let maximum = cfg.limits.max_connections
     let workers = std.num.min(maximum, 128)
+    let jobs = std.sync.Channel.new<StreamJob>(std.num.min(maximum, 64))
+    defer jobs.close_drain { move job => StreamJob.cancel(move job) }
     let queue = std.sync.Channel.new<Accepted>(std.num.min(maximum, 256))
     defer queue.close_drain { move item =>
         let Accepted { fd, .. } = item
         std.sys.Net.close_quiet(move fd)
     }
-    std.sys.Stdio.eprintln(r#"{"event":"listening","version":"veriprox"}"#)
+    let bound = std.sync.Channel.new<bool>(1)
+    defer bound.release()
+    let enable_h3 = match cfg.listeners.https {
+        .Some(h) => h.enable_http3
+        .None => false
+    }
+    let started = true
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        if enable_h3 {
+            let q = fork { serve_quic(cfg, identity, jobs, traffic, m, bound) }
+            tasks.push_linear(move q)
+            started = bound.recv() catch { _ => false }
+            if !started { traffic.draining.store(true, .Release) }
+        }
+        if started { std.sys.Stdio.eprintln(r#"{"event":"listening","service":"veriprox"}"#) }
+        if identity.is_some() {
+            for _ in 0..std.num.min(workers, 32) {
+                let w = fork { stream_worker(jobs, rt, traffic, m) }
+                tasks.push_linear(move w)
+            }
+        }
         for _ in 0..workers {
-            let w = fork { proxy_worker(queue, traffic, rt, m, identity) }
+            let w = fork { proxy_worker(queue, traffic, rt, m, identity, jobs, sip_key) }
             tasks.push_linear(move w)
         }
         let a = fork { accept_loop(plain, false, queue, traffic, maximum) }
@@ -173,6 +198,7 @@ pub fn run_server(cfg: veriprox.core.ProxyConfig, sip_key: std.crypto.SipKey)
         traffic.draining.store(true, .Release)
         veriprox.io.begin_drain(cfg.observability.graceful_shutdown_secs * 1000)
         queue.close()
+        jobs.close()
         std.tasks.Task.join_ok(move a)
         std.tasks.Task.join_ok(move b)
         std.tasks.Task.join_ok(move c)
@@ -180,4 +206,5 @@ pub fn run_server(cfg: veriprox.core.ProxyConfig, sip_key: std.crypto.SipKey)
         std.tasks.Task.join_ok(move e)
         tasks.drain_with { move task => std.tasks.Task.join_ok(move task) }
     }
+    if !started { fail veriprox.io.Error.Bind }
 }

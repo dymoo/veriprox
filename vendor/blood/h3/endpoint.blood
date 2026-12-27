@@ -1924,3 +1924,14 @@ pub fn Server.close(move s: Server) needs { quic.Native, std.sys.Net, std.sys.Cl
 pub fn Server.server_name(s: Server, conn_id: u64) -> Option<str> needs { quic.Native } {
     s.qsrv.server_name(conn_id)
 }
+
+// Veriprox extension. Stop pulling from an origin when the peer's flow
+// control window is full, without stalling the other streams.
+pub fn Server.peer_ip(s: Server, conn_id: u64) -> Option<str> { s.qsrv.peer_ip(conn_id) }
+
+pub fn Server.backpressured(s: Server, conn_id: u64, id: quic.StreamId) -> bool needs { quic.Native } {
+    if s.conns.get_view(conn_id) is .Some(st) {
+        if state_has_pending_tx(st, id.raw()) { return true }
+    }
+    s.qsrv.queued(conn_id, id) > 262144
+}

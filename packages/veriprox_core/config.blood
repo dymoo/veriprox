@@ -32,6 +32,7 @@ pub struct HttpsConfig {
     pub enable_http3: bool = false
     pub quic_listen: Option<str> = .None
     pub alt_svc_max_age: u64 = 86400
+    pub advertised_http3_port: Option<u16> = .None
     pub self_signed_dev: bool = true
     pub cert_pem_path: Option<str> = .None
     pub key_pem_path: Option<str> = .None

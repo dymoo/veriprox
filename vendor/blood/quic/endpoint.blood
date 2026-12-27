@@ -1333,3 +1333,16 @@ pub fn Server.server_name(s: Server, conn_id: u64) -> Option<str> needs { Native
     let slot = s.slot_for(conn_id) catch { _ => return .None }
     s.peers[slot].conn.server_name()
 }
+
+// Veriprox extension. Read the current peer and outstanding bytes from
+// the server-owned connection, including after a validated migration.
+pub fn Server.peer_ip(s: Server, conn_id: u64) -> Option<str> {
+    let slot = s.slot_for(conn_id) catch { _ => return .None }
+    .Some(s.peers[slot].remote.ip().text())
+}
+
+pub fn Server.queued(s: Server, conn_id: u64, id: StreamId) -> u64 needs { Native } {
+    let slot = s.slot_for(conn_id) catch { _ => return 0 }
+    let state = s.peers[slot].conn.stream_state(id) catch { _ => return 0 }
+    state.tx_queued_bytes
+}
